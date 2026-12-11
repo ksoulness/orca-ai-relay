@@ -126,13 +126,22 @@ function New-RelayTargetDefinition {
       pane pin, composer and answer expression, so two destinations on the same
       machine never share a guess.
     #>
-    param([Parameter(Mandatory)][string]$Name, $Node, [Parameter(Mandatory)][string]$Where)
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        $Node,
+        [Parameter(Mandatory)][string]$Where,
+        # Extra keys accepted only by a caller that knows what they mean. The
+        # opt-in tracked trial passes its `observe` block this way, so the raw
+        # one-shot keeps refusing every key it does not read.
+        [string[]]$ExtraKeys = @()
+    )
 
     if ([string]::IsNullOrWhiteSpace($Name) -or $Name -cne $Name.Trim() -or $Name -match '[\x00-\x1f]') {
         throw (New-RelayFailure 'RLY117' "destination name '$Name' is not usable: it must be non-empty, without surrounding whitespace or control characters")
     }
 
-    Assert-RelayAllowedKeys -Object $Node -Allowed @('urlPrefix', 'label', 'pageId', 'worktreeId', 'composer', 'send', 'reply') -Where $Where
+    $allowedKeys = @('urlPrefix', 'label', 'pageId', 'worktreeId', 'composer', 'send', 'reply') + @($ExtraKeys)
+    Assert-RelayAllowedKeys -Object $Node -Allowed $allowedKeys -Where $Where
 
     $urlPrefix = [string](Get-RelayField $Node 'urlPrefix')
     if ([string]::IsNullOrWhiteSpace($urlPrefix)) {
@@ -196,7 +205,13 @@ function Get-RelayConfig {
       is refused, so a stale `dot` block can never silently steer a run that
       meant to name an explicit destination.
     #>
-    param([Parameter(Mandatory)][string]$Path)
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        # Additive escape hatch for the opt-in tracked trial. Defaults are empty,
+        # so the raw one-shot still refuses any key it does not read.
+        [string[]]$ExtraTopLevelKeys = @(),
+        [string[]]$ExtraTargetKeys = @()
+    )
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw (New-RelayFailure 'RLY101' "config file not found: $Path")
     }
@@ -212,7 +227,7 @@ function Get-RelayConfig {
     }
 
     if ($null -ne $targetsNode) {
-        Assert-RelayAllowedKeys -Object $doc -Allowed @('worktree', 'targets') -Where 'config'
+        Assert-RelayAllowedKeys -Object $doc -Allowed (@('worktree', 'targets') + @($ExtraTopLevelKeys)) -Where 'config'
         if ($targetsNode -isnot [System.Management.Automation.PSCustomObject]) {
             throw (New-RelayFailure 'RLY114' 'targets must be a JSON object that maps each destination name to its own settings')
         }
@@ -222,16 +237,16 @@ function Get-RelayConfig {
         }
         $list = New-Object System.Collections.Generic.List[object]
         foreach ($name in $names) {
-            $list.Add((New-RelayTargetDefinition -Name $name -Node (Get-RelayField $targetsNode $name) -Where "targets.$name"))
+            $list.Add((New-RelayTargetDefinition -Name $name -Node (Get-RelayField $targetsNode $name) -Where "targets.$name" -ExtraKeys $ExtraTargetKeys))
         }
         $targets = $list.ToArray()
     }
     else {
-        Assert-RelayAllowedKeys -Object $doc -Allowed @('worktree', 'dot', 'composer', 'send', 'reply') -Where 'config'
+        Assert-RelayAllowedKeys -Object $doc -Allowed (@('worktree', 'dot', 'composer', 'send', 'reply') + @($ExtraTopLevelKeys)) -Where 'config'
         if ($null -eq $dotNode) {
             throw (New-RelayFailure 'RLY103' 'the config has no destinations: add a targets map, or the single dot block with dot.urlPrefix')
         }
-        Assert-RelayAllowedKeys -Object $dotNode -Allowed @('urlPrefix', 'pageId', 'worktreeId') -Where 'dot'
+        Assert-RelayAllowedKeys -Object $dotNode -Allowed (@('urlPrefix', 'pageId', 'worktreeId') + @($ExtraTargetKeys)) -Where 'dot'
         $legacy = [ordered]@{
             urlPrefix  = Get-RelayField $dotNode 'urlPrefix'
             pageId     = Get-RelayField $dotNode 'pageId'
@@ -240,7 +255,7 @@ function Get-RelayConfig {
             send       = Get-RelayField $doc 'send'
             reply      = Get-RelayField $doc 'reply'
         }
-        $targets = @(New-RelayTargetDefinition -Name 'dot' -Node ([pscustomobject]$legacy) -Where 'dot')
+        $targets = @(New-RelayTargetDefinition -Name 'dot' -Node ([pscustomobject]$legacy) -Where 'dot' -ExtraKeys $ExtraTargetKeys)
     }
 
     $worktree = [string](Get-RelayField $doc 'worktree')

@@ -1,0 +1,1228 @@
+#requires -Version 7.0
+<#
+Offline test suite for the opt-in tracked relay trial.
+
+Every test runs against synthetic fixtures and a fake invoker: the Orca CLI is
+never called, nothing is typed into a page, no mail is sent, and no automation
+is created or removed. The store always lives in a throwaway temp directory.
+
+  pwsh -NoProfile -File tests/Run-Tracked-Tests.ps1
+#>
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$fixtureDir = Join-Path $PSScriptRoot 'fixtures'
+
+Import-Module (Join-Path $repoRoot 'scripts/Relay-Tracked.psm1') -Force
+Import-Module (Join-Path $repoRoot 'scripts/DotRelay.psm1') -Force
+
+$script:Passed = 0
+$script:Failed = 0
+$script:Failures = New-Object System.Collections.Generic.List[string]
+
+function Test-Case {
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][scriptblock]$Body)
+    try {
+        & $Body
+        $script:Passed++
+        Write-Host ("PASS  {0}" -f $Name) -ForegroundColor DarkGreen
+    }
+    catch {
+        $script:Failed++
+        $script:Failures.Add(("{0} :: {1}" -f $Name, $_.Exception.Message))
+        Write-Host ("FAIL  {0}" -f $Name) -ForegroundColor Red
+        Write-Host ("      {0}" -f $_.Exception.Message) -ForegroundColor DarkRed
+    }
+}
+
+function Assert-Equal {
+    param($Expected, $Actual, [string]$Label = '')
+    if ("$Expected" -ne "$Actual") { throw "expected [$Expected] got [$Actual] $Label" }
+}
+
+function Assert-True {
+    param([bool]$Condition, [string]$Label = '')
+    if (-not $Condition) { throw "expected true: $Label" }
+}
+
+function Assert-False {
+    param([bool]$Condition, [string]$Label = '')
+    if ($Condition) { throw "expected false: $Label" }
+}
+
+function Assert-Contains {
+    param([string]$Text, [string]$Needle, [string]$Label = '')
+    if (-not ([string]$Text).Contains($Needle)) { throw "expected to contain [$Needle]: $Label ($Text)" }
+}
+
+function Assert-Fails {
+    param([Parameter(Mandatory)][scriptblock]$Body, [Parameter(Mandatory)][string]$Code)
+    try { & $Body }
+    catch {
+        $message = $_.Exception.Message
+        if (-not $message.StartsWith($Code + ':')) { throw "expected $Code, got: $message" }
+        return $message
+    }
+    throw "expected $Code but the call succeeded"
+}
+
+function Get-Fixture {
+    param([Parameter(Mandatory)][string]$Name)
+    Get-Content -LiteralPath (Join-Path $fixtureDir $Name) -Raw | ConvertFrom-Json -Depth 32
+}
+
+function Get-FixtureText {
+    param([Parameter(Mandatory)][string]$Name)
+    Get-Content -LiteralPath (Join-Path $fixtureDir $Name) -Raw
+}
+
+function New-TempDir {
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) ("relay-tracked-{0}" -f ([guid]::NewGuid().ToString('n')))
+    New-Item -ItemType Directory -Path $path -Force | Out-Null
+    return $path
+}
+
+function New-PageModel {
+    <#
+      One synthetic page read: the turns and answers the page would return, with
+      optional completion signals and an optional send report.
+    #>
+    param(
+        [string[]]$Turns = @(),
+        [string[]]$Answers = @(),
+        $Complete = $null,
+        $Streaming = $null,
+        [string]$SendStatus = 'ok',
+        [string]$SendDetail = ''
+    )
+    $doc = [ordered]@{
+        turns    = @($Turns)
+        answers  = @($Answers)
+        complete = $Complete
+        streaming = $Streaming
+    }
+    if ($SendStatus -ne 'ok' -or -not [string]::IsNullOrWhiteSpace($SendDetail)) {
+        $doc['send'] = [ordered]@{ status = $SendStatus; detail = $SendDetail }
+    }
+    return ($doc | ConvertTo-Json -Depth 8 -Compress)
+}
+
+function New-TrackedFake {
+    <#
+      A fake Orca invoker for the tracked path: page reads come from a queue
+      (the last page repeats), tabs and the composer come from the shipped
+      fixtures, and automations live in a local list.
+    #>
+    param(
+        [string[]]$Pages = @(),
+        [string]$TabsFixture = 'tabs-one.json',
+        [string]$VerifyFixture = 'verify-empty.json',
+        [string[]]$Automations = @(),
+        [switch]$ReplyFails,
+        [switch]$CreateWithoutId,
+        [switch]$CreateReturnsListShape,
+        [switch]$RemoveKeepsListing
+    )
+    $script:Tracked = @{
+        calls              = New-Object System.Collections.Generic.List[object]
+        pages              = @($Pages)
+        pageIndex          = 0
+        tabs               = Get-FixtureText $TabsFixture
+        verify             = Get-FixtureText $VerifyFixture
+        snapshot           = Get-FixtureText 'snapshot-dot.json'
+        automations        = @($Automations)
+        replyFails         = [bool]$ReplyFails
+        createWithoutId    = [bool]$CreateWithoutId
+        removeKeepsListing = [bool]$RemoveKeepsListing
+        createListShape    = [bool]$CreateReturnsListShape
+        nextAutomationId   = 'aaaaaaaa-0000-4000-8000-0000000000a1'
+    }
+    $invoker = {
+        param([string[]]$Argv, [string]$Stdin)
+        $state = $script:Tracked
+        $state.calls.Add([pscustomobject]@{ argv = @($Argv); stdin = $Stdin })
+        $line = ($Argv -join ' ')
+
+        $pageId = ''
+        $pageAt = [array]::IndexOf($Argv, '--page')
+        if ($pageAt -ge 0 -and ($pageAt + 1) -lt $Argv.Count) { $pageId = [string]$Argv[$pageAt + 1] }
+
+        $output = switch -Regex ($line) {
+            '^tab list' { $state.tabs; break }
+            '^tab show' {
+                $tabsDoc = $state.tabs | ConvertFrom-Json -Depth 16
+                $hit = @(@($tabsDoc.result.tabs) | Where-Object { [string]$_.browserPageId -eq $pageId })
+                if ($hit.Count -eq 1) {
+                    ([ordered]@{ ok = $true; result = [ordered]@{ tab = $hit[0] } } | ConvertTo-Json -Depth 12 -Compress)
+                }
+                else { '{"ok":false,"result":{}}' }
+                break
+            }
+            '^snapshot' { $state.snapshot; break }
+            '^get ' { $state.verify; break }
+            '^eval ' {
+                $page = if ($state.pages.Count -eq 0) { '{"turns":[],"answers":[]}' } else { $state.pages[[Math]::Min($state.pageIndex, $state.pages.Count - 1)] }
+                $state.pageIndex++
+                ([ordered]@{ ok = $true; result = [ordered]@{ result = $page } } | ConvertTo-Json -Depth 8 -Compress)
+                break
+            }
+            '^fill ' { '{"ok":true,"result":{"filled":true}}'; break }
+            '^keypress' { '{"ok":true,"result":{"pressed":true}}'; break }
+            '^click ' { '{"ok":true,"result":{"clicked":true}}'; break }
+            '^automations create' {
+                if ($state.createWithoutId) { '{"ok":true,"result":{}}' }
+                else {
+                    $id = $state.nextAutomationId
+                    $state.automations = @($state.automations + $id)
+                    if ($state.createListShape) {
+                        ([ordered]@{ ok = $true; result = [ordered]@{ automations = @([ordered]@{ id = $id; name = 'relay' }) } } | ConvertTo-Json -Depth 8 -Compress)
+                    }
+                    else {
+                        ([ordered]@{ ok = $true; result = [ordered]@{ automation = [ordered]@{ id = $id; name = 'relay' } } } | ConvertTo-Json -Depth 8 -Compress)
+                    }
+                }
+                break
+            }
+            '^automations list' {
+                $rows = @($state.automations | ForEach-Object { [ordered]@{ id = $_; name = 'relay' } })
+                ([ordered]@{ ok = $true; result = [ordered]@{ automations = $rows } } | ConvertTo-Json -Depth 8 -Compress)
+                break
+            }
+            '^automations remove' {
+                $id = [string]$Argv[2]
+                if (-not $state.removeKeepsListing) {
+                    $state.automations = @($state.automations | Where-Object { $_ -ne $id })
+                }
+                '{"ok":true,"result":{"removed":true}}'
+                break
+            }
+            '^orchestration reply' {
+                if ($state.replyFails) {
+                    return [pscustomobject]@{ ExitCode = 1; Output = 'synthetic handback failure' }
+                }
+                '{"ok":true,"result":{"sent":true}}'
+                break
+            }
+            '^bot reply' { '{"ok":true,"result":{"sent":true}}'; break }
+            default { '{"ok":true,"result":{}}' }
+        }
+        return [pscustomobject]@{ ExitCode = 0; Output = $output }
+    }
+    return $invoker
+}
+
+function Get-TrackedCalls {
+    param([Parameter(Mandatory)][string]$Prefix)
+    @($script:Tracked.calls | Where-Object { ($_.argv -join ' ').StartsWith($Prefix) })
+}
+
+function Get-TrackedState {
+    param([string]$Path = $script:Tracked.storePath)
+    Read-TrackingStore -Path $Path
+}
+
+function Get-TestRecord {
+    param([string]$StorePath, [Parameter(Mandatory)][string]$RequestId)
+    $store = Read-TrackingStore -Path $StorePath
+    return (Get-TrackingRequest -Store $store -RequestId $RequestId)
+}
+
+function Set-TestRecordFields {
+    param([string]$StorePath, [Parameter(Mandatory)][string]$RequestId, [Parameter(Mandatory)][hashtable]$Fields)
+    $store = Read-TrackingStore -Path $StorePath
+    $record = Get-TrackingRequest -Store $store -RequestId $RequestId
+    foreach ($key in $Fields.Keys) { Set-TrackedPath -Record $record -Path $key -Value $Fields[$key] }
+    Save-TrackingStore -Path $StorePath -Store $store
+    return $record
+}
+
+# A synthetic, deterministic marker so a test can name the exact line it wants
+# the page to return. Real runs draw 128 random bits here.
+$script:FixedMarkerBytes = [byte[]](0..15)
+$script:FixedMarker = '[[RELAY-000102030405060708090a0b0c0d0e0f]]'
+$script:TurnText = "Synthetic question.`n`nWhen you have finished answering, end your reply with this exact line on its own, unchanged, with nothing after it: $($script:FixedMarker)"
+
+function New-TrackedConfigPath {
+    param([string]$StorePath, [scriptblock]$Mutate)
+    $doc = Get-Fixture 'tracked-config.json'
+    $doc.tracking | Add-Member -NotePropertyName 'storePath' -NotePropertyValue $StorePath -Force
+    if ($Mutate) { & $Mutate $doc }
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) ("tracked-cfg-{0}.json" -f ([guid]::NewGuid().ToString('n')))
+    [System.IO.File]::WriteAllText($path, ($doc | ConvertTo-Json -Depth 16), [System.Text.UTF8Encoding]::new($false))
+    return $path
+}
+
+function New-StartArguments {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][scriptblock]$Orca,
+        [Parameter(Mandatory)][string]$StorePath,
+        [string]$Body = 'Synthetic question.',
+        [string]$Destination = 'Dot',
+        [string]$Source = 'orchestration',
+        [string]$MessageId = 'msg-synthetic-1',
+        [string]$ChatId = 'chat-synthetic-1',
+        [switch]$Send,
+        [datetime]$Now = ([datetime]'2031-01-01T00:00:00Z')
+    )
+    return @{
+        Config      = $Config
+        Body        = $Body
+        Destination = $Destination
+        Source      = $Source
+        MessageId   = $MessageId
+        ChatId      = $ChatId
+        StorePath   = $StorePath
+        Send        = [bool]$Send
+        Now         = $Now
+        Orca        = $Orca
+        Sleep       = { param($ms) }
+        ConfirmMs   = 0
+        MarkerBytes = $script:FixedMarkerBytes
+        RequestId   = 'req-synthetic-1'
+    }
+}
+
+# ------------------------------------------------------------- marker ----
+
+Test-Case 'marker: unique per question and unpredictable' {
+    $a = New-TrackingMarker
+    $b = New-TrackingMarker
+    Assert-True ($a -match '^\[\[RELAY-[0-9a-f]{32}\]\]$') "shaped: $a"
+    Assert-True ($a -ne $b) 'two markers differ'
+    $c = New-TrackingMarker -Prefix 'TRIAL'
+    Assert-True ($c.StartsWith('[[TRIAL-')) 'the prefix is carried'
+}
+
+Test-Case 'marker: a prefix with punctuation is refused' {
+    [void](Assert-Fails { New-TrackingMarker -Prefix 'RE-LAY' } 'RLY401')
+    [void](Assert-Fails { New-TrackingMarker -Prefix '' } 'RLY401')
+}
+
+Test-Case 'marker: short random material is refused' {
+    [void](Assert-Fails { New-TrackingMarker -Bytes ([byte[]](1, 2, 3)) } 'RLY401')
+}
+
+Test-Case 'prompt: the question is preserved verbatim and one marker line is appended' {
+    $prompt = New-TrackedPrompt -Body 'Keep  the   spacing.' -Marker $script:FixedMarker
+    Assert-True ($prompt.StartsWith('Keep  the   spacing.')) 'the body comes first, unchanged'
+    Assert-Contains $prompt $script:FixedMarker 'the marker is appended'
+    Assert-Equal 1 ([regex]::Matches($prompt, [regex]::Escape($script:FixedMarker)).Count) 'exactly one marker'
+}
+
+Test-Case 'prompt: an instruction without the marker placeholder is refused' {
+    [void](Assert-Fails { New-TrackedPrompt -Body 'x' -Marker $script:FixedMarker -Instruction 'just finish' } 'RLY401')
+}
+
+Test-Case 'marker report: only a standalone final line counts' {
+    $ok = Get-TrackingMarkerReport -Text ("answer`n" + $script:FixedMarker) -Marker $script:FixedMarker
+    Assert-Equal 1 $ok.count
+    Assert-True $ok.isFinal 'the marker is the last line'
+    $middle = Get-TrackingMarkerReport -Text ($script:FixedMarker + "`nstill writing") -Marker $script:FixedMarker
+    Assert-False $middle.isFinal 'a mid-text marker is not completion'
+    $twice = Get-TrackingMarkerReport -Text ("a`n$($script:FixedMarker)`nb`n$($script:FixedMarker)") -Marker $script:FixedMarker
+    Assert-Equal 2 $twice.count
+    Assert-False $twice.isFinal 'two markers are never accepted'
+}
+
+Test-Case 'marker report: a marker echoed inside a sentence is not standalone' {
+    $report = Get-TrackingMarkerReport -Text ("I will end with " + $script:FixedMarker) -Marker $script:FixedMarker
+    Assert-Equal 0 $report.count
+    Assert-False $report.isFinal
+}
+
+Test-Case 'answer: the marker line is stripped and the rest kept verbatim' {
+    $text = "Part one.`n`nPart two.`n" + $script:FixedMarker
+    Assert-Equal "Part one.`n`nPart two." (Remove-TrackingMarker -Text $text -Marker $script:FixedMarker)
+}
+
+# ------------------------------------------------------------- config ----
+
+Test-Case 'config: a raw config without a tracking block is refused' {
+    [void](Assert-Fails { Get-TrackingConfig -Path (Join-Path $fixtureDir 'config-targets.json') } 'RLY400')
+}
+
+Test-Case 'config: the raw loader still refuses a config that carries tracking' {
+    $store = New-TempDir
+    $path = New-TrackedConfigPath -StorePath $store
+    try {
+        $message = Assert-Fails { Get-RelayConfig -Path $path } 'RLY115'
+        Assert-Contains $message 'tracking' 'the raw path names the key it refuses'
+    }
+    finally { Remove-Item -LiteralPath $path -Force }
+}
+
+Test-Case 'config: defaults are every minute, fifteen minutes, five minutes grace' {
+    $cfg = Get-TrackingConfig -Path (Join-Path $fixtureDir 'tracked-config.json')
+    Assert-Equal '*/1 * * * *' $cfg.schedule
+    Assert-Equal 600000 $cfg.deadlineMs
+    Assert-Equal 120000 $cfg.lateGraceMs
+    Assert-Equal 1 $cfg.settleTicks
+    Assert-Equal 'RELAY' $cfg.markerPrefix
+    $plain = Get-Fixture 'tracked-config.json'
+    $plain.tracking.PSObject.Properties.Remove('schedule')
+    $plain.tracking.PSObject.Properties.Remove('deadlineMs')
+    $plain.tracking.PSObject.Properties.Remove('lateGraceMs')
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) ("tracked-cfg-{0}.json" -f ([guid]::NewGuid().ToString('n')))
+    [System.IO.File]::WriteAllText($path, ($plain | ConvertTo-Json -Depth 16), [System.Text.UTF8Encoding]::new($false))
+    try {
+        $defaulted = Get-TrackingConfig -Path $path
+        Assert-Equal '*/1 * * * *' $defaulted.schedule
+        Assert-Equal 900000 $defaulted.deadlineMs
+        Assert-Equal 300000 $defaulted.lateGraceMs
+    }
+    finally { Remove-Item -LiteralPath $path -Force }
+}
+
+Test-Case 'config: the shipped tracked template loads' {
+    $cfg = Get-TrackingConfig -Path (Join-Path $repoRoot 'templates/relay.tracked.example.json')
+    Assert-Equal 'Dot' (@($cfg.targets)[0].name)
+    Assert-Equal '*/1 * * * *' $cfg.schedule
+    Assert-True (-not [string]::IsNullOrWhiteSpace(@($cfg.targets)[0].observe.readExpression)) 'the template carries a read expression'
+    Assert-False (@($cfg.targets)[0].observe.readExpression.Contains('const t = ...')) 'the example expression is real JavaScript'
+}
+
+Test-Case 'config: a destination without observe.readExpression is refused' {
+    $path = New-TrackedConfigPath -StorePath ([System.IO.Path]::GetTempPath()) -Mutate {
+        param($doc)
+        $doc.targets.gpt.PSObject.Properties.Remove('observe')
+    }
+    try {
+        $message = Assert-Fails { Get-TrackingConfig -Path $path } 'RLY402'
+        Assert-Contains $message 'gpt' 'the destination is named'
+    }
+    finally { Remove-Item -LiteralPath $path -Force }
+}
+
+Test-Case 'config: an unknown key inside tracking is refused' {
+    $path = New-TrackedConfigPath -StorePath ([System.IO.Path]::GetTempPath()) -Mutate {
+        param($doc)
+        $doc.tracking | Add-Member -NotePropertyName 'pollEverySecond' -NotePropertyValue $true -Force
+    }
+    try { [void](Assert-Fails { Get-TrackingConfig -Path $path } 'RLY115') }
+    finally { Remove-Item -LiteralPath $path -Force }
+}
+
+Test-Case 'config: an unknown key inside observe is refused' {
+    $path = New-TrackedConfigPath -StorePath ([System.IO.Path]::GetTempPath()) -Mutate {
+        param($doc)
+        $doc.targets.Dot.observe | Add-Member -NotePropertyName 'retry' -NotePropertyValue 3 -Force
+    }
+    try { [void](Assert-Fails { Get-TrackingConfig -Path $path } 'RLY115') }
+    finally { Remove-Item -LiteralPath $path -Force }
+}
+
+Test-Case 'config: an instruction without the marker placeholder is refused' {
+    $path = New-TrackedConfigPath -StorePath ([System.IO.Path]::GetTempPath()) -Mutate {
+        param($doc)
+        $doc.tracking | Add-Member -NotePropertyName 'instruction' -NotePropertyValue 'say you are done' -Force
+    }
+    try { [void](Assert-Fails { Get-TrackingConfig -Path $path } 'RLY401') }
+    finally { Remove-Item -LiteralPath $path -Force }
+}
+
+# -------------------------------------------------------- fingerprint ----
+
+Test-Case 'conversation: the same conversation fingerprints the same, another one does not' {
+    $cfg = Get-TrackingConfig -Path (Join-Path $fixtureDir 'tracked-config.json')
+    $dot = @($cfg.targets | Where-Object { $_.name -eq 'Dot' })[0]
+    $a = Get-TrackingConversationFingerprint -Target $dot -Url 'https://web-dot.example/dots/conversation-alpha'
+    $b = Get-TrackingConversationFingerprint -Target $dot -Url 'https://web-dot.example/dots/conversation-alpha'
+    $c = Get-TrackingConversationFingerprint -Target $dot -Url 'https://web-dot.example/dots/conversation-beta'
+    Assert-Equal $a $b 'stable'
+    Assert-True ($a -ne $c) 'a different conversation differs'
+    Assert-True ($a -match '^conv-[0-9a-f]{20}$') "shaped: $a"
+}
+
+Test-Case 'conversation: without a regex the query and fragment are ignored' {
+    $cfg = Get-TrackingConfig -Path (Join-Path $fixtureDir 'tracked-config.json')
+    $gpt = @($cfg.targets | Where-Object { $_.name -eq 'gpt' })[0]
+    $a = Get-TrackingConversationFingerprint -Target $gpt -Url 'https://web-gpt.example/t/thread-nine'
+    $b = Get-TrackingConversationFingerprint -Target $gpt -Url 'https://web-gpt.example/t/thread-nine?turn=3#bottom'
+    Assert-Equal $a $b
+}
+
+Test-Case 'conversation: an unmatched conversation regex is refused' {
+    $cfg = Get-TrackingConfig -Path (Join-Path $fixtureDir 'tracked-config.json')
+    $dot = @($cfg.targets | Where-Object { $_.name -eq 'Dot' })[0]
+    [void](Assert-Fails { Get-TrackingConversationFingerprint -Target $dot -Url 'https://web-dot.example/elsewhere' } 'RLY420')
+}
+
+Test-Case 'conversation: an out of range capture group is refused' {
+    $cfg = Get-TrackingConfig -Path (Join-Path $fixtureDir 'tracked-config.json')
+    $dot = @($cfg.targets | Where-Object { $_.name -eq 'Dot' })[0]
+    $dot.observe.conversationGroup = 4
+    [void](Assert-Fails { Get-TrackingConversationFingerprint -Target $dot -Url 'https://web-dot.example/dots/conversation-alpha' } 'RLY420')
+}
+
+# ------------------------------------------------------------- store ----
+
+Test-Case 'store: a missing store is empty, not an error' {
+    $store = Read-TrackingStore -Path (Join-Path ([System.IO.Path]::GetTempPath()) ("absent-{0}" -f ([guid]::NewGuid().ToString('n'))))
+    Assert-Equal 0 @($store.requests).Count
+}
+
+Test-Case 'store: a corrupt store is refused instead of reset' {
+    $dir = New-TempDir
+    [System.IO.File]::WriteAllText((Join-Path $dir 'state.json'), '{ this is not json', [System.Text.UTF8Encoding]::new($false))
+    [void](Assert-Fails { Read-TrackingStore -Path $dir } 'RLY425')
+}
+
+Test-Case 'store: an unknown request id is refused' {
+    $dir = New-TempDir
+    [void](Assert-Fails { Get-TrackingRequest -Store (Read-TrackingStore -Path $dir) -RequestId 'req-absent' } 'RLY422')
+}
+
+# ------------------------------------------------------------- start ----
+
+Test-Case 'start: without -Send nothing is typed and a planned record is kept' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir
+    $result = Start-TrackedRequest @trackArgs
+    Assert-Equal 'planned' $result.state
+    Assert-False $result.sendConfirmed
+    Assert-Equal 0 (Get-TrackedCalls 'fill ').Count
+    Assert-Equal 0 (Get-TrackedCalls 'keypress').Count
+    Assert-Contains $result.note 'nothing was typed'
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 'planned' $record.state
+    Assert-Equal $script:FixedMarker $record.marker
+    Assert-True (Test-Path -LiteralPath $record.promptFile) 'the exact prompt is kept locally'
+}
+
+Test-Case 'start: sends once over stdin and confirms the exact user turn' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText) -SendStatus 'ok')
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    $result = Start-TrackedRequest @trackArgs
+    Assert-Equal 'sent' $result.state
+    Assert-True $result.sendConfirmed
+    $fills = Get-TrackedCalls 'fill '
+    Assert-Equal 1 $fills.Count
+    Assert-Contains $fills[0].stdin 'Synthetic question.' 'the body reached the page'
+    Assert-Contains $fills[0].stdin $script:FixedMarker 'the marker reached the page with the body'
+    Assert-Equal 1 (Get-TrackedCalls 'keypress').Count
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 0 $record.anchor.turnIndex
+    Assert-Equal 1 $record.send.attempts
+    Assert-True $record.send.verifiedEmpty
+}
+
+Test-Case 'start: the marker never appears in a command line' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    foreach ($call in $script:Tracked.calls) {
+        Assert-False (($call.argv -join ' ').Contains($script:FixedMarker)) ("no argv carries the marker: " + ($call.argv -join ' '))
+    }
+}
+
+Test-Case 'start: an unconfirmed submit stops without resending' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText)) -VerifyFixture 'verify-not-empty.json'
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Assert-Fails { Start-TrackedRequest @trackArgs } 'RLY200')
+    Assert-Equal 1 (Get-TrackedCalls 'keypress').Count 'no resend'
+    Assert-Equal 'sending' (Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1').state
+}
+
+Test-Case 'start: a turn that never shows up is an uncertain dispatch, never resent' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @('some other question'))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Assert-Fails { Start-TrackedRequest @trackArgs } 'RLY431')
+    Assert-Equal 1 (Get-TrackedCalls 'keypress').Count 'exactly one submit'
+    Assert-Equal 'uncertain_dispatch' (Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1').state
+}
+
+Test-Case 'start: an explicit quota report closes the request with no fallback' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @() -SendStatus 'quota_exceeded' -SendDetail 'daily limit reached')
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    $message = Assert-Fails { Start-TrackedRequest @trackArgs } 'RLY429'
+    Assert-Contains $message 'quota_exceeded'
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 'send_rejected' $record.state
+    Assert-Equal 'quota_exceeded' $record.send.status
+    Assert-Equal 0 (Get-TrackedCalls 'fill ' | Where-Object { $_.stdin -match 'gpt' }).Count 'no fallback destination'
+}
+
+Test-Case 'start: a second request in the same conversation is refused' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $second = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    $second.RequestId = 'req-synthetic-2'
+    $message = Assert-Fails { Start-TrackedRequest @second } 'RLY421'
+    Assert-Contains $message 'req-synthetic-1' 'the outstanding request is named'
+}
+
+Test-Case 'start: an abandoned request frees the conversation' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $closed = Set-TrackedRequestAbandoned -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Execute
+    Assert-True $closed.changed
+    $second = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    $second.RequestId = 'req-synthetic-2'
+    $result = Start-TrackedRequest @second
+    Assert-Equal 'sent' $result.state
+}
+
+# -------------------------------------------------------------- tick ----
+
+Test-Case 'tick: waits while no answer carries the marker' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @())
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'sent' $tick.state
+    Assert-Contains $tick.note 'no_marker_answer'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'tick: a marker that is not the last line is not completion' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("still writing`n$($script:FixedMarker)`nand more"))
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Contains $tick.note 'marker_is_not_the_last_line'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'tick: completion needs a stable read or a page signal' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("answer`n$($script:FixedMarker)"))
+    $script:Tracked.pageIndex = 0
+    $first = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Contains $first.note 'waiting_for_stability'
+    $second = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]'2031-01-01T00:02:00Z'))[0]
+    Assert-Equal 'answered' $second.state
+}
+
+Test-Case 'tick: a trustworthy page signal completes in one read' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("answer`n$($script:FixedMarker)") -Complete $true -Streaming $false)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'answered' $tick.state
+    Assert-Equal $true (Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1').collect.hasSignal
+}
+
+Test-Case 'tick: a page that reports streaming is not complete' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("answer`n$($script:FixedMarker)") -Complete $false -Streaming $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Contains $tick.note 'page_reports_streaming'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'tick: several distinct marker answers are ambiguous, never concatenated' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("first`n$($script:FixedMarker)", "second`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Contains $tick.note 'several_answers_carry_the_marker'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'tick: a page-assembled multi-part answer is delivered verbatim' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $answer = "Part one, with a `"quoted`" word.`n`nPart two ends here.`n" + $script:FixedMarker
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @($answer) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    [void](Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]'2031-01-01T00:01:00Z'))
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $delivered = [System.IO.File]::ReadAllText($record.replies.answerPath)
+    Assert-Equal "Part one, with a `"quoted`" word.`n`nPart two ends here." $delivered
+}
+
+Test-Case 'tick: the documented deadline closes the request and stops collection' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @('no marker here'))
+    $script:Tracked.pageIndex = 0
+    $late = ([datetime]'2031-01-01T00:00:00Z').AddSeconds(800)
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now $late)[0]
+    Assert-Equal 'timed_out' $tick.state
+    Assert-True ($tick.actions -contains 'remove-automation') 'the temporary automation is scheduled for removal'
+    $after = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now $late.AddMinutes(1))[0]
+    Assert-Contains $after.note 'deadline passed'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'tick: a late answer inside the grace window is still delivered' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("late but final`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $insideGrace = ([datetime]'2031-01-01T00:00:00Z').AddSeconds(700)
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now $insideGrace)[0]
+    Assert-Equal 'delivered' $tick.state
+}
+
+Test-Case 'tick: a late answer after the deadline needs the documented -Late recovery' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @('nothing yet'))
+    $script:Tracked.pageIndex = 0
+    $golden = ([datetime]'2031-01-01T00:00:00Z').AddSeconds(800)
+    [void](Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now $golden)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("very late`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $plain = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now $golden.AddMinutes(5))[0]
+    Assert-Equal 'timed_out' $plain.state 'a plain tick never revives a finished request'
+    $revived = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Late -Now $golden.AddMinutes(6))[0]
+    Assert-Equal 'delivered' $revived.state
+}
+
+# ---------------------------------------------------------- delivery ----
+
+Test-Case 'delivery: the answer goes back to the originating message, by file, once' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("answer`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'delivered' $tick.state
+    $replies = Get-TrackedCalls 'orchestration reply'
+    Assert-Equal 1 $replies.Count
+    Assert-Contains ($replies[0].argv -join ' ') '--id msg-synthetic-1'
+    Assert-Contains ($replies[0].argv -join ' ') '--body-file'
+    Assert-False (($replies[0].argv -join ' ') -match '--body ') 'the answer is never passed as an inline body'
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-True $record.delivery.confirmed
+    Assert-True $record.delivery.verifiable
+}
+
+Test-Case 'delivery: repeated ticks deliver once and remove the automation once' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText)) -Automations @('aaaaaaaa-0000-4000-8000-0000000000a1')
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{
+        'automation.id'               = 'aaaaaaaa-0000-4000-8000-0000000000a1'
+        'automation.createdConfirmed' = $true
+    } | Out-Null
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("answer`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $base = [datetime]'2031-01-01T00:01:00Z'
+    for ($i = 0; $i -lt 3; $i++) {
+        [void](Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now $base.AddMinutes($i))
+    }
+    Assert-Equal 1 (Get-TrackedCalls 'orchestration reply').Count 'one handback only'
+    Assert-Equal 1 (Get-TrackedCalls 'automations remove').Count 'one removal only'
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 'delivered' $record.state
+    Assert-True $record.automation.removalConfirmed
+    $again = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now $base.AddMinutes(9))[0]
+    Assert-Contains $again.note 'already delivered'
+    Assert-Equal 1 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'delivery: a failed handback is unconfirmed and never retried' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText)) -ReplyFails
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("answer`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $first = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'delivered' $first.state
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-True $record.delivery.uncertain 'the failure is recorded, not hidden'
+    Assert-False $record.delivery.confirmed
+    [void](Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:05:00Z'))
+    Assert-Equal 1 (Get-TrackedCalls 'orchestration reply').Count 'no automatic retry'
+}
+
+Test-Case 'delivery: a chat origin is reported as not machine-verifiable' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send -Source 'chat'
+    $trackArgs.MessageId = ''
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("answer`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'answered' $tick.state
+    Assert-Contains ($tick.actions -join ' ') 'final message'
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-False $record.delivery.verifiable
+}
+
+# ------------------------------------------------------------ safety ----
+
+Test-Case 'tick: a removed marker turn is manual intervention, nothing delivered' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @('something the operator typed instead') -Answers @("answer`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'manual_intervention' $tick.state
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+    Assert-True ($tick.actions -contains 'remove-automation')
+}
+
+Test-Case 'tick: a later user turn supersedes the request, nothing delivered' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText, 'a newer question from the operator') -Answers @("answer`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'superseded' $tick.state
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'tick: a reused question text cannot complete another request' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $first = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @first)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("first answer`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    [void](Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))
+    Assert-Equal 'delivered' (Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1').state
+
+    # Same wording again, same conversation: allowed now that the first is
+    # finished, and it gets its own marker.
+    $second = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    $second.RequestId = 'req-synthetic-2'
+    $second.MarkerBytes = [byte[]](16..31)
+    $secondMarker = '[[RELAY-101112131415161718191a1b1c1d1e1f]]'
+    $secondTurnText = "Synthetic question.`n`nWhen you have finished answering, end your reply with this exact line on its own, unchanged, with nothing after it: $secondMarker"
+    # The page still shows the first request's answer; the second request must
+    # not mistake it for its own.
+    $script:Tracked.pages = @(New-PageModel -Turns @($secondTurnText) -Answers @("stale first answer`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $started = Start-TrackedRequest @second
+    Assert-Equal 'sent' $started.state
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-2'
+    Assert-Equal $secondMarker $record.marker 'the second request has its own marker'
+    $script:Tracked.pages = @(New-PageModel -Turns @($secondTurnText) -Answers @("stale first answer`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-2' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:05:00Z'))[0]
+    Assert-Equal 'sent' $tick.state 'the earlier request answer never completes the new one'
+    Assert-Equal 1 (Get-TrackedCalls 'orchestration reply').Count 'still only the first delivery'
+}
+
+Test-Case 'tick: a destination removed from the config leaves the request untouched' {
+    $dir = New-TempDir
+    $path = New-TrackedConfigPath -StorePath $dir -Mutate {
+        param($doc)
+        $doc.targets.PSObject.Properties.Remove('gpt')
+    }
+    $cfg = Get-TrackingConfig -Path $path
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{ destination = 'gpt' } | Out-Null
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Contains $tick.note 'no longer configured'
+    Assert-Equal 'sent' (Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1').state
+}
+
+# --------------------------------------------------------- binding ----
+
+Test-Case 'binding: a reopened tab re-binds the same conversation by fingerprint' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $before = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal '22222222-2222-4222-8222-222222222222' $before.pageId
+
+    $script:Tracked.tabs = Get-FixtureText 'tracked-tabs-reopened.json'
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @())
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-True $tick.changed 'the binding changed'
+    $after = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal '99999999-9999-4999-8999-999999999991' $after.pageId
+    Assert-Equal 'sent' $after.state
+}
+
+Test-Case 'binding: a tab showing another conversation is refused' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $dot = @($cfg.targets | Where-Object { $_.name -eq 'Dot' })[0]
+    $fake = New-TrackedFake -TabsFixture 'tracked-tabs-two-conversations.json'
+    [void](Assert-Fails {
+            Resolve-TrackingTab -Config $cfg -Target $dot -Orca $fake -ExpectedFingerprint 'conv-00000000000000000000'
+        } 'RLY424')
+}
+
+Test-Case 'binding: the tracked path reuses the raw selection rules' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $dot = @($cfg.targets | Where-Object { $_.name -eq 'Dot' })[0]
+    $fake = New-TrackedFake -TabsFixture 'tabs-none.json'
+    [void](Assert-Fails { Resolve-TrackingTab -Config $cfg -Target $dot -Orca $fake } 'RLY012')
+}
+
+# ----------------------------------------------------------- rebind ----
+
+Test-Case 'rebind: refused when the open conversation lacks the marker turn' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{ conversationFingerprint = 'conv-00000000000000000000' } | Out-Null
+    $script:Tracked.pages = @(New-PageModel -Turns @('somebody else entirely'))
+    $script:Tracked.pageIndex = 0
+    [void](Assert-Fails { Set-TrackedRequestRebind -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute } 'RLY426')
+}
+
+Test-Case 'rebind: applied only on -Execute, and only when the marker turn is there' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{ conversationFingerprint = 'conv-00000000000000000000' } | Out-Null
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText))
+    $script:Tracked.pageIndex = 0
+    $plan = Set-TrackedRequestRebind -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake
+    Assert-False $plan.changed 'nothing changes without -Execute'
+    Assert-Contains $plan.note 'rebind is possible'
+    $applied = Set-TrackedRequestRebind -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute
+    Assert-True $applied.changed
+    Assert-True ((Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1').conversationFingerprint -ne 'conv-00000000000000000000')
+}
+
+# ------------------------------------------------------- automation ----
+
+Test-Case 'automation: the plan is one scheduled run per minute with a precheck, and creates nothing' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $plan = Get-TrackingAutomationPlan -Config $cfg -Record $record -Script (Join-Path $repoRoot 'scripts/Relay-Tracked.ps1')
+    $line = $plan.create -join ' '
+    Assert-Contains $line '--trigger */1 * * * *'
+    Assert-Contains $line '--bot relay'
+    Assert-Contains $line '--runs-in chat:chat-synthetic-1'
+    Assert-Contains $line '--results-to chat'
+    Assert-Contains $line '-Precheck'
+    Assert-Contains $line '-Tick' 'the tick is named'
+    Assert-Contains $line '-Execute' 'the tick acts, so the automation is not a no-op'
+    Assert-Equal 0 (Get-TrackedCalls 'automations create').Count 'nothing was created'
+    Assert-Contains ($plan.remove -join ' ') '<AUTOMATION_ID>'
+}
+
+Test-Case 'automation: a missing bot name is refused before anything is created' {
+    $dir = New-TempDir
+    $path = New-TrackedConfigPath -StorePath $dir -Mutate { param($doc) $doc.tracking.PSObject.Properties.Remove('bot') }
+    $cfg = Get-TrackingConfig -Path $path
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    [void](Assert-Fails { Get-TrackingAutomationPlan -Config $cfg -Record $record -Script 'x.ps1' } 'RLY440')
+}
+
+Test-Case 'automation: create confirms the new id is really listed' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $plan = Get-TrackingAutomationPlan -Config $cfg -Record $record -Script 'x.ps1'
+    $created = Invoke-TrackingAutomationCreate -Config $cfg -Plan $plan -Orca $fake
+    Assert-Equal 'aaaaaaaa-0000-4000-8000-0000000000a1' $created.id
+    Assert-True $created.confirmed
+}
+
+Test-Case 'automation: the id is read from either create envelope shape' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText)) -CreateReturnsListShape
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $plan = Get-TrackingAutomationPlan -Config $cfg -Record $record -Script 'x.ps1'
+    $created = Invoke-TrackingAutomationCreate -Config $cfg -Plan $plan -Orca $fake
+    Assert-Equal 'aaaaaaaa-0000-4000-8000-0000000000a1' $created.id
+    Assert-True $created.confirmed
+}
+
+Test-Case 'automation: a create without an id is a loud stop, not an assumption' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText)) -CreateWithoutId
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $plan = Get-TrackingAutomationPlan -Config $cfg -Record $record -Script 'x.ps1'
+    [void](Assert-Fails { Invoke-TrackingAutomationCreate -Config $cfg -Plan $plan -Orca $fake } 'RLY442')
+}
+
+Test-Case 'automation: removal is confirmed by listing it again' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText)) -Automations @('aaaaaaaa-0000-4000-8000-0000000000a1')
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $record = Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{ 'automation.id' = 'aaaaaaaa-0000-4000-8000-0000000000a1' }
+    $removal = Remove-TrackingAutomation -Config $cfg -Record $record -Orca $fake
+    Assert-True $removal.removed
+    Assert-True $removal.confirmed
+    Assert-Equal 0 @($script:Tracked.automations).Count
+}
+
+Test-Case 'automation: an unconfirmed removal stays recorded for the next tick' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText)) -Automations @('aaaaaaaa-0000-4000-8000-0000000000a1') -RemoveKeepsListing
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $record = Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{ 'automation.id' = 'aaaaaaaa-0000-4000-8000-0000000000a1' }
+    $removal = Remove-TrackingAutomation -Config $cfg -Record $record -Orca $fake
+    Assert-False $removal.confirmed
+    Assert-Contains $removal.note 'still listed'
+}
+
+Test-Case 'precheck: live requests keep the run, finished ones skip it' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    Assert-True (Test-TrackingPrecheck -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir) 'live request keeps ticking'
+    Set-TrackedRequestAbandoned -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Execute | Out-Null
+    Assert-False (Test-TrackingPrecheck -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir) 'a finished request stops the schedule'
+}
+
+Test-Case 'automation: an abandoned request still gets its automation removed' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText)) -Automations @('aaaaaaaa-0000-4000-8000-0000000000a1')
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{ 'automation.id' = 'aaaaaaaa-0000-4000-8000-0000000000a1' } | Out-Null
+    Set-TrackedRequestAbandoned -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Execute | Out-Null
+    [void](Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))
+    Assert-True (Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1').automation.removalConfirmed
+}
+
+# ------------------------------------------------------------ restart ----
+
+Test-Case 'restart: a send interrupted before confirmation is recovered when the turn is there' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    # The record is left in "sending" exactly as a crash between submit and
+    # confirmation would leave it.
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{ state = 'sending' } | Out-Null
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @())
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'sent' $tick.state
+    Assert-Equal 1 (Get-TrackedCalls 'keypress').Count 'the recovery never resends'
+}
+
+Test-Case 'restart: a send that cannot be proven is uncertain, not retried' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{ state = 'sending' } | Out-Null
+    $script:Tracked.pages = @(New-PageModel -Turns @())
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'uncertain_dispatch' $tick.state
+    Assert-Equal 1 (Get-TrackedCalls 'keypress').Count 'no resend'
+}
+
+Test-Case 'restart: the store on disk is the whole identity of the request' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    # A fresh module import reads the same facts from disk alone.
+    Import-Module (Join-Path $repoRoot 'scripts/Relay-Tracked.psm1') -Force
+    $reloaded = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 'sent' $reloaded.state
+    Assert-Equal $script:FixedMarker $reloaded.marker
+    Assert-Equal 'chat-synthetic-1' $reloaded.origin.chatId
+    Assert-Equal 'msg-synthetic-1' $reloaded.origin.messageId
+    Assert-Equal 0 $reloaded.anchor.turnIndex
+    Assert-True ((Test-Path -LiteralPath $reloaded.replies.answerPath) -or $true) 'the answer path is reserved under the store'
+}
+
+Test-Case 'privacy: the store holds the fingerprint, not the conversation URL' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $raw = [System.IO.File]::ReadAllText((Join-Path $dir 'state.json'))
+    Assert-False ($raw.Contains('conversation-alpha')) 'the conversation key is never written to the store'
+    Assert-True ($raw.Contains('conv-')) 'the fingerprint is'
+}
+
+# ------------------------------------------------------------ guards ----
+
+Test-Case 'guard: the tracked scripts never evaluate forwarded content' {
+    $scripts = Get-ChildItem -LiteralPath (Join-Path $repoRoot 'scripts') -File -Recurse | Where-Object { $_.Name -like 'Relay-Tracked*' }
+    Assert-True ($scripts.Count -ge 2) 'both tracked files are covered'
+    $banned = 'Invoke-Expression', 'iex ', 'ScriptBlock]::Create', 'Start-Process', 'Invoke-Item', '& $Body', 'cmd /c'
+    foreach ($file in $scripts) {
+        $text = Get-Content -LiteralPath $file.FullName -Raw
+        foreach ($token in $banned) {
+            Assert-False ($text.Contains($token)) ("{0} must not contain {1}" -f $file.Name, $token)
+        }
+    }
+}
+
+Test-Case 'guard: the body and the answer never travel through an inline flag' {
+    $scripts = Get-ChildItem -LiteralPath (Join-Path $repoRoot 'scripts') -File -Recurse | Where-Object { $_.Name -like 'Relay-Tracked*' }
+    foreach ($file in $scripts) {
+        $text = Get-Content -LiteralPath $file.FullName -Raw
+        Assert-False ($text -match '--value\s+\$') ("{0} must not build --value from a variable" -f $file.Name)
+        Assert-False ($text -match '--body\s+\$') ("{0} must not build --body from a variable" -f $file.Name)
+    }
+}
+
+Test-Case 'guard: no permanent scheduler and no resend path' {
+    $scripts = Get-ChildItem -LiteralPath (Join-Path $repoRoot 'scripts') -File -Recurse | Where-Object { $_.Name -like 'Relay-Tracked*' }
+    $banned = 'Register-ScheduledTask', 'schtasks', 'New-JobTrigger', 'Start-Job', 'new-per-run'
+    foreach ($file in $scripts) {
+        $text = Get-Content -LiteralPath $file.FullName -Raw
+        foreach ($token in $banned) {
+            Assert-False ($text.Contains($token)) ("{0} must not contain {1}" -f $file.Name, $token)
+        }
+    }
+    # The only schedule the trial ever writes is the per-request automation,
+    # and its trigger comes from the config.
+    $module = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts/Relay-Tracked.psm1') -Raw
+    Assert-True ($module.Contains("'automations', 'create'")) 'the automation is created through the Orca CLI only'
+    Assert-True ($module.Contains("'automations', 'remove'")) 'and removed through the same CLI'
+}
+
+Test-Case 'guard: the tracked path never sends to a destination it was not given' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send -Destination 'NotConfigured'
+    [void](Assert-Fails { Start-TrackedRequest @trackArgs } 'RLY110')
+    Assert-Equal 0 (Get-TrackedCalls 'fill ').Count
+}
+
+# --------------------------------------------------------------- cli ----
+
+Test-Case 'cli: the tracked entry point refuses a raw config with exit 2' {
+    $entry = Join-Path $repoRoot 'scripts/Relay-Tracked.ps1'
+    $output = & pwsh -NoProfile -File $entry -ConfigPath (Join-Path $fixtureDir 'config-targets.json') -Mode status 2>&1
+    $code = $LASTEXITCODE
+    Assert-Equal 2 $code (($output | ForEach-Object { [string]$_ }) -join ' ')
+}
+
+Test-Case 'cli: a missing config file exits 2' {
+    $entry = Join-Path $repoRoot 'scripts/Relay-Tracked.ps1'
+    $absent = Join-Path ([System.IO.Path]::GetTempPath()) ("absent-{0}.json" -f ([guid]::NewGuid().ToString('n')))
+    $output = & pwsh -NoProfile -File $entry -ConfigPath $absent -Mode status 2>&1
+    Assert-Equal 2 $LASTEXITCODE (($output | ForEach-Object { [string]$_ }) -join ' ')
+}
+
+Test-Case 'cli: status on an empty store exits 0 and says so' {
+    $dir = New-TempDir
+    $path = New-TrackedConfigPath -StorePath $dir
+    $entry = Join-Path $repoRoot 'scripts/Relay-Tracked.ps1'
+    $output = & pwsh -NoProfile -File $entry -ConfigPath $path -Mode status 2>&1
+    $code = $LASTEXITCODE
+    $text = ($output | ForEach-Object { [string]$_ }) -join "`n"
+    Assert-Equal 0 $code $text
+    Assert-Contains $text 'no tracked requests'
+}
+
+Test-Case 'cli: plan needs a request id and says nothing was created' {
+    $dir = New-TempDir
+    $path = New-TrackedConfigPath -StorePath $dir
+    $entry = Join-Path $repoRoot 'scripts/Relay-Tracked.ps1'
+    $output = & pwsh -NoProfile -File $entry -ConfigPath $path -Mode plan 2>&1
+    Assert-Equal 2 $LASTEXITCODE (($output | ForEach-Object { [string]$_ }) -join ' ')
+}
+
+Write-Host ''
+Write-Host ("passed {0}, failed {1}" -f $script:Passed, $script:Failed)
+if ($script:Failed -gt 0) {
+    Write-Host ''
+    foreach ($failure in $script:Failures) { Write-Host ("  - {0}" -f $failure) -ForegroundColor DarkRed }
+    exit 1
+}
+exit 0

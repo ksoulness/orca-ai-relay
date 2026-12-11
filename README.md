@@ -53,6 +53,35 @@ see [Fail-closed rules](#fail-closed-rules).
 
 See [docs/SAFETY.md](docs/SAFETY.md) for the full contract.
 
+## Opt-in tracked trial
+
+The raw path waits for the answer inside the same process. A separate,
+**opt-in** trial adds what a longer wait needs — and nothing about the raw path
+changes unless a config says so:
+
+- one unique, unpredictable **completion marker** per question, appended only in
+  the tracked path, so reused wording or a stale answer can never be mistaken
+  for this question's answer;
+- a **local request store** holding the request identity, the conversation
+  fingerprint, the originating chat, the message anchor, the collected replies
+  and the delivery state across a process restart;
+- **one temporary scheduled Orca automation per request** — every minute by
+  default — created only after a confirmed send and removed only after a
+  confirmed handback, or at the documented deadline. No permanent scheduler, no
+  daemon.
+
+A config opts in with a `tracking` block; the raw one-shot then refuses that
+file instead of quietly ignoring the block, and the tracked entry point refuses
+a config without one.
+
+```powershell
+pwsh -NoProfile -File .\scripts\Relay-Tracked.ps1 -ConfigPath .\relay.tracked.json -Mode start -Destination Dot -BodyFile .\message.txt
+```
+
+Full contract, state machine, failure codes and the safe live trial procedure:
+[docs/TRACKED-TRIAL.md](docs/TRACKED-TRIAL.md). The shipped example is
+[templates/relay.tracked.example.json](templates/relay.tracked.example.json).
+
 ## Requirements
 
 - Orca with bots (`orca bot list` works). Verified against Orca `1.4.304`.
@@ -172,18 +201,23 @@ during the migration.
 ```
 scripts/Relay-OneShot.ps1   entry point; without -Send it only looks
 scripts/DotRelay.psm1       destination, selection, settle and reply logic (testable)
+scripts/Relay-Tracked.ps1   entry point for the opt-in tracked trial (start/tick/status/…)
+scripts/Relay-Tracked.psm1  marker, local store, state machine and automation plan (testable)
 scripts/Audit-Staged.ps1    pre-publish scan for secrets and real identifiers
 templates/SOUL.md           portable behaviour contract for the bot
 templates/relay.example.json            several destinations
 templates/relay.single-dot.example.json one destination, the original shape
+templates/relay.tracked.example.json    one destination, opt-in tracking
 .github/workflows/tests.yml the offline suite plus audit, on every push and PR
 tests/Run-Tests.ps1         offline suite, synthetic fixtures, no live sends
+tests/Run-Tracked-Tests.ps1 offline suite for the tracked trial, same fixtures
 tests/fixtures/             synthetic Orca JSON envelopes, configs and snapshots
 docs/HOWTO.md               setup, daily use, and adding or removing a destination
 docs/SAFETY.md              the invariants and every failure code
 docs/CLI-CONTRACT.md        the Orca CLI surface this was validated against
 docs/TROUBLESHOOTING.md     symptom to fix
 docs/VALIDATION.md          what was run, on what versions
+docs/TRACKED-TRIAL.md       the opt-in tracked trial: states, codes, live trial plan
 ```
 
 ## One relay, in order
@@ -209,6 +243,7 @@ Offline only: synthetic fixtures, an injected fake invoker, no live sends.
 
 ```powershell
 pwsh -NoProfile -File .\tests\Run-Tests.ps1 -IncludeAudit
+pwsh -NoProfile -File .\tests\Run-Tracked-Tests.ps1
 ```
 
 The suite covers the destination list itself: a destination added by editing the
@@ -231,6 +266,14 @@ See [docs/VALIDATION.md](docs/VALIDATION.md) for the recorded run.
 它绝不自行动手完成消息里的要求，绝不在发送不确定时重发，也绝不猜标签——每个目
 标只能精确匹配一个标签，匹配到 0 个或 2 个就停下报告。加 `-Send` 才会发，不加只
 做解析；`-ListDestinations` 可以只列出当前配置了哪些目标。
+
+另有一个**可选开启**的跟踪试验（`Relay-Tracked.ps1` + 配置里的 `tracking`
+块，与上面的原样转发完全分离）：每条问题带一个一次性、不可预测的完成标记，本地
+存一笔请求记录（请求身份、会话指纹、原提问会话、消息锚点、已收回复、投递状态，
+进程重启后仍可续），同一会话同时只允许一笔在办请求；发送确认后只建**一个**临时
+Orca 定时自动化（默认每分钟一次，带 precheck 兜底），确认交回原会话后才删除，绝
+不建常驻调度器。发送不确定绝不重发，也不换目标。细节见
+[docs/TRACKED-TRIAL.md](docs/TRACKED-TRIAL.md)。
 
 ## License
 

@@ -38,6 +38,18 @@ The multi-destination work added no Orca CLI call at all: a destination is a
 config entry, and every runtime call the relay makes is one of the commands
 above.
 
+The tracked trial added help-only checks for the automation verbs, and one
+read-only `orca automations trigger-options` run. **No automation was created,
+edited or removed, and no message was sent**, while validating them:
+
+- `orca automations create` with `--bot`, `--name`, `--trigger`, `--precheck`,
+  `--precheck-timeout`, `--prompt`, `--runs-in`, `--results-to`, `--json`
+- `orca automations list`, `show`, `remove`, `runs`, `edit` (`--disabled`,
+  `--trigger none`)
+- `orca automations trigger-options`: Slack, GitHub, Linear, Gmail and calendar
+  events only; no web-page reply event, so a schedule is the only start a page
+  answer can use
+
 ## Test suite
 
 ```powershell
@@ -67,6 +79,32 @@ Coverage by area:
 The same command runs on every push to `main` and on every pull request through
 `.github/workflows/tests.yml` (Windows runner, `pwsh` 7), so the published tree
 is checked by the same suite that is described here.
+
+## Tracked trial suite
+
+```powershell
+pwsh -NoProfile -File .\tests\Run-Tracked-Tests.ps1
+```
+
+Result: **75 passed, 0 failed.**
+
+| area | cases | proves |
+| --- | --- | --- |
+| marker and prompt | 7 | markers are unique, bracketed and unpredictable; a bad prefix is refused; the question is preserved verbatim with exactly one marker line appended; an instruction without `{marker}` is refused; only one standalone final marker counts; the marker is stripped before handback |
+| config | 8 | a raw config is refused by the tracked entry point and a tracking config by the raw one; defaults are every minute, fifteen minutes, five minutes grace; a destination without `observe.readExpression`, an unknown key in `tracking` or `observe`, and an instruction without `{marker}` are all refused; the shipped template loads |
+| conversation fingerprint | 4 | the same conversation fingerprints the same and another one differs; query and fragment are ignored without a regex; an unmatched or out-of-range `conversationRegex` is refused |
+| local store | 5 | a missing store is empty; a corrupt store is refused instead of reset; an unknown id is refused; the on-disk record is the whole identity of the request; the store holds the fingerprint, not the conversation URL |
+| dispatch | 8 | without `-Execute` nothing is typed; a real send goes over stdin once, submits once and confirms the marker turn; the marker never appears in an argument list; an unconfirmed submit stops without resending; a turn that never appears is an uncertain dispatch; a quota report closes the request with no fallback; a second live request in one conversation is refused; abandoning frees the conversation |
+| collection | 10 | waits without a marker answer; a non-final marker is not completion; stability or a page signal completes; `streaming` blocks completion; several marker answers are ambiguous and never concatenated; a page-assembled multi-part answer is delivered verbatim; the deadline closes the request; a late answer inside the grace window is delivered; `-Late` is the only recovery after it; a reused question never completes another request |
+| delivery | 4 | the answer returns to the originating message id by file, once; repeated ticks deliver once and remove the automation once; a failed handback is recorded as unconfirmed and never retried; a chat origin is reported as not machine-verifiable |
+| safety | 5 | a deleted marker turn is manual intervention; a later user turn supersedes; a destination removed from the config leaves the request untouched; the tracked path never sends to an unconfigured destination; the guard scans cover both tracked files |
+| binding and rebind | 5 | a reopened tab re-binds by fingerprint; a tab showing another conversation is refused; the raw selection rules are reused; a rebind is refused without the marker turn and applied only on `-Execute` |
+| automation | 9 | the plan is one cron run per minute with a precheck and a named destination chat, and creates nothing; a missing bot name is refused; create confirms the listed id; a create without an id is a loud stop; removal is confirmed by listing again; an unconfirmed removal stays recorded; the precheck keeps live runs and skips finished ones; an abandoned request still loses its automation |
+| restart | 3 | a send interrupted before confirmation recovers to `sent` without resending; a send that cannot be proven becomes `uncertain_dispatch`; a fresh module load rebuilds the request from disk |
+
+Every case uses an injected fake invoker with synthetic page reads from
+`tests/fixtures/`, and a throwaway store directory. No page was typed into, no
+mail was sent, no automation was created or removed.
 
 All runtime interaction in these tests goes through an injected fake invoker
 that replays synthetic envelopes from `tests/fixtures/`, so the Orca runtime is
@@ -116,3 +154,13 @@ code, a desktop adapter, or a copy of an installed profile.
 - Destination names are compared by whole name, ignoring letter case. Nearby
   names (`Muse网页` and `Muse webpage`) are not treated as the same destination,
   and nothing warns that they look alike: choose names that cannot be confused.
+- The tracked trial's six runtime questions — automation creation returning a
+  readable id, a scheduled run removing its own automation, `--runs-in chat:`
+  landing the result in that chat, cross-chat `orchestration reply`, precheck
+  exit semantics on this build, and the need for a missed-run grace window — are
+  verified only as documented CLI behaviour, not at runtime, because verifying
+  them means creating a real automation. They are steps 4 to 6 of the live
+  trial in [TRACKED-TRIAL.md](TRACKED-TRIAL.md).
+- `observe.readExpression` and the optional page completion signal are
+  site-specific. Without a signal the trial falls back to quiescence, which is
+  weaker against a page that pauses mid-answer.

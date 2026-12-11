@@ -19,3 +19,7 @@ jobs:
       - name: Run the offline suite and the data audit
         shell: pwsh
         run: ./tests/Run-Tests.ps1 -IncludeAudit
+
+      - name: Run the opt-in tracked trial suite
+        shell: pwsh
+        run: ./tests/Run-Tracked-Tests.ps1

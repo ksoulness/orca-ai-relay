@@ -68,3 +68,54 @@ failed call can never be read as success.
 - `orca terminal send`, `orca computer *`, `orca automations *`: out of scope
   for a courier and unnecessary authority.
 - Any executor of the forwarded text: there is none anywhere in this repo.
+
+## The tracked trial's surface
+
+The opt-in tracked trial ([docs/TRACKED-TRIAL.md](TRACKED-TRIAL.md)) uses the
+same browser and reply verbs as the raw path, plus the automation verbs. These
+were confirmed read-only with `orca <command> --help` and
+`orca automations trigger-options` on Orca `1.4.304`; **nothing was created,
+edited or removed** while validating them.
+
+| purpose | command | options relied on |
+| --- | --- | --- |
+| read the conversation | `orca eval` | `--page`, `--expression` returning one object |
+| create the one temporary automation | `orca automations create` | `--bot`, `--name`, `--trigger <cron>`, `--precheck`, `--precheck-timeout`, `--prompt`, `--runs-in chat:<id>`, `--results-to chat`, `--json` |
+| confirm its id | `orca automations list` | `--json` |
+| remove it | `orca automations remove` | `<id>`, `--json` |
+| disarm it if removal is unconfirmed | `orca automations edit` | `--disabled`, or `--trigger none` |
+| run history while trialling | `orca automations runs` | `--id <automation>` |
+| which events can start a bot automation | `orca automations trigger-options` | none |
+
+What the help text settled, and what it did not:
+
+- `--trigger` accepts a five-field cron expression, so "every minute" is
+  `--trigger "*/1 * * * *"`; presets and RRULEs exist but are not used.
+- `trigger-options` lists Slack, GitHub, Linear, Gmail and calendar events and
+  says plainly that only a time starts anything else. There is **no web-page
+  reply event**, so a scheduled tick is the only way to notice an answer on a
+  page. That is why the trial is cron-based.
+- `--precheck` "runs a command only before scheduled runs; exit code 0
+  continues, any other exit, error, or timeout skips the run", and it is
+  bypassed by a manual run. The trial uses that as its leak guard: a finished
+  request makes the precheck exit non-zero, so a left-behind automation becomes
+  an inert skip.
+- `--runs-in new` is the default and a run "made from a chat other than its Home
+  Chat runs in that chat, so its results reach whoever asked there";
+  `--results-to chat` is the default. The trial names the originating chat
+  explicitly with `--runs-in chat:<id>` and leaves `--results-to chat`.
+- `orca orchestration reply` takes `--id <msg_id>` with `--body-file`, and
+  `--from <handle>` defaults to the calling chat. Whether a reply issued from a
+  scheduled run reaches the chat that asked is a runtime question; the trial
+  records the receipt as its confirmation and flags the rest as unverified.
+- `orca automations remove <id>` "remove[s] an Orca automation and its run
+  history", which means a removed trial automation leaves no run history
+  behind — good for privacy, and it also means the trial must record its own
+  outcome locally, which it does.
+- The listing envelope was confirmed once, read-only, on this machine:
+  `orca automations list --json` returns `result.automations[]` with `id`,
+  `name`, `prompt`, `precheck`, `enabled`, `rrule`, `nextRunAt`,
+  `missedRunGraceMinutes`, `lastRunAt` and friends, plus a second
+  `result.items[]` of `{ automationId, selector, usageSummary }` and an
+  `orphanCount`. The trial reads `result.automations[].id` for both its "is it
+  listed" check and its removal confirmation, and never touches `items`.

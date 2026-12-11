@@ -57,6 +57,20 @@ Stop and report transport status only when any of these is true:
 - the reply destination cannot be determined, or `-Source orchestration` was
   used without `-MessageId`.
 
+The tracked trial adds these stop conditions, all of which end in a reported
+terminal state rather than a retry:
+
+- the send could not be confirmed, either because the composer still holds text
+  or because the marker turn is not on the page: no resend, ever;
+- the page reports a quota, disabled or ambiguous send: no resend, no fallback;
+- the same conversation already has a live tracked request;
+- the open tab shows a conversation this request is not bound to, and no
+  explicit rebind was asked for;
+- the marker turn disappeared, appears twice, or a later user turn appeared
+  after it: nothing is delivered;
+- two different answers carry the marker: they are never concatenated;
+- the local store cannot be read: nothing is reset, nothing is resent.
+
 ## Failure codes
 
 | code | exit | meaning |
@@ -91,6 +105,27 @@ Stop and report transport status only when any of these is true:
 | `RLY300` | 4 | no new answer appeared before the timeout |
 | `RLY301` | 4 | the answer was still changing at the timeout |
 | `RLY302` | 4 | the answer was empty |
+
+Codes used only by the opt-in tracked trial (`Relay-Tracked.ps1`):
+
+| code | exit | meaning |
+| --- | --- | --- |
+| `RLY400` | 2 | the config has no `tracking` block, so it is a raw config |
+| `RLY401` | 2 | a bad tracking setting: unknown key, unusable marker prefix, or an instruction without `{marker}` |
+| `RLY402` | 2 | a destination has no `observe.readExpression` |
+| `RLY420` | 2 | the tab URL does not match `observe.conversationRegex`, or the capture group is unusable |
+| `RLY421` | 2 | this conversation already has a live tracked request; the outstanding one is named |
+| `RLY422` | 2 | no tracked request with that id, or a mode that needs one |
+| `RLY423` | 2 | the request is finished, so the action does not apply |
+| `RLY424` | 2 | the open tab now shows another conversation; refused unless rebound explicitly |
+| `RLY425` | 2 | the local store is unreadable or was written by a newer version; never reset |
+| `RLY426` | 2 | a rebind was refused: the open conversation does not carry this request's marker turn exactly once |
+| `RLY428` | 2 | the marker appears in several user turns, so nothing can be attributed |
+| `RLY429` | 2 | the page reported `quota_exceeded`, `disabled` or `ambiguous`; no resend, no fallback |
+| `RLY431` | 2 | the sent turn could not be found after submit: uncertain dispatch, no resend |
+| `RLY440` | 2 | no `tracking.bot`, so no temporary automation can be planned |
+| `RLY441` | 2 | `observe.readExpression` did not return the expected object |
+| `RLY442` | 2 | the temporary automation was created but its id could not be read; remove it by hand |
 
 ## Data hygiene for anyone sharing this repo
 
