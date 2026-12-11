@@ -1027,6 +1027,7 @@ Test-Case 'automation: the plan is one scheduled run per minute with a precheck,
     $line = $plan.create -join ' '
     Assert-Contains $line '--trigger */1 * * * *'
     Assert-Contains $line '--bot relay'
+    Assert-False ($plan.name -match '\s') 'the automation name has no spaces'
     Assert-Contains $line '--runs-in new'
     Assert-Contains $line '--results-to none'
     Assert-False ($line.Contains('--results-to chat')) 'a one-minute tick never posts into a chat'

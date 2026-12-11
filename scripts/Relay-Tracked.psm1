@@ -795,7 +795,10 @@ function Get-TrackingAutomationPlan {
         $tick = $tick.Replace('{id}', $requestId).Replace('{config}', $configPath).Replace('{script}', $Script)
     }
 
-    $name = 'relay ' + $requestId
+    # No spaces: the name is what the trial matches on when the create reply
+    # carries no readable id, and it is the only part of this argv a human might
+    # retype by hand.
+    $name = 'relay-' + $requestId
     $runsIn = [string](Get-RelayField $Config 'runsIn')
     if ([string]::IsNullOrWhiteSpace($runsIn)) { $runsIn = 'new' }
     $resultsTo = [string](Get-RelayField $Config 'resultsTo')

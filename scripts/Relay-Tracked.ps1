@@ -201,6 +201,7 @@ try {
                 Write-Output ("precheck: " + $plan.precheck)
                 Write-Output ("tick:     " + $plan.tick)
                 Write-Output ("remove:   orca " + (($plan.remove -join ' ').Replace('<AUTOMATION_ID>', '<the id create returned>')))
+                Write-Output 'the precheck and prompt values contain spaces and quotes: -CreateAutomation passes them as single arguments, so create it that way rather than retyping this line in a shell'
                 Write-Output 'nothing was created'
             }
         }
