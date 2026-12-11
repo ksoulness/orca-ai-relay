@@ -34,6 +34,63 @@ carries it. That single rule settles reused wording, stale answers, and answers
 still being streamed. The marker line is removed before the answer is handed
 back, so the requester never sees it.
 
+## Native summary completion (opt-in, one destination at a time)
+
+One page in this workspace refuses the marker outright: asked to end its answer
+with `[[RELAY-…]]`, its own assistant answers, in plain words, that it will not
+emit a relay validation line. For such a page there is a second, **narrow**
+completion mode. It is off by default, it is decided per destination, and it
+never appends anything to the question:
+
+```json
+"observe": {
+  "completion": "native-summary",
+  "summary": { "expectedLists": [6, 2] },
+  "readExpression": "…"
+}
+```
+
+That page renders a summary card of its own after the answer, so completion is
+decided on structure instead of on a line:
+
+- **the anchor is positional, not textual.** Before anything is typed, the tick
+  path records how many user turns the conversation already has. Ours is the one
+  turn that appears beyond that count whose text is this question. An identical
+  question that was already in the conversation sits at or below the baseline and
+  can never be picked, so a recurring wording is not a hazard.
+- **nothing is appended.** The prompt file is the question, byte for byte — there
+  is no marker to strip and none is created.
+- **the card must be ours and complete.** Exactly one summary card may belong to
+  our turn, it must carry exactly the sections listed in `expectedLists` in that
+  order, every section must have exactly the expected number of items, and no
+  item may be blank. A card that belongs to an earlier turn is stale; two cards
+  for one turn are ambiguous; a card with fewer items than expected is still
+  rendering. None of those count, and none are ever joined or guessed at.
+- **the page must settle.** Either the page reports its own completion signal, or
+  the same card is read unchanged for `settleTicks` extra reads.
+- **nothing else counts.** A short "done" bubble on its own is not completion, an
+  ordinary unmarked answer is not completion, and the trial never treats "the
+  page stopped talking" as finished. If the card never reaches its expected shape
+  the request times out like any other.
+
+The page reports the cards it rendered as `summaryCards`, each
+`{ turn, title, lists }`, where `turn` is the user turn the card belongs to and
+`lists` is the ordered content of every list on the card's face. What gets handed
+back is what a reader sees for that turn: the assistant's own bubbles, then each
+section of the card with its items on their own lines and a blank line between
+sections. The handback, the store and the one temporary automation are the same
+as the marker mode — this changes how completion is decided, not how delivery
+happens.
+
+**Scope, stated plainly.** This is not a general "the answer finished" signal. It
+proves one thing only: *this page rendered a card of exactly this shape for my own
+turn.* If that page stops rendering cards, changes its section counts, or renders
+a different kind of card for a different task, this mode stops completing and the
+request times out — which is why `expectedLists` is per destination and per trial,
+why the mode must be switched on deliberately, and why the marker remains the
+default everywhere else. Two destinations also cannot both watch one conversation:
+the outstanding-request rule is per conversation, so one live request at a time.
+
 ## One reply, several bubbles
 
 Some chat pages render one answer as **several distinct assistant messages** —
@@ -527,8 +584,9 @@ recorded as an event in the store, not passed off as a scheduled write.
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-98 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
-block-to-line reconstruction, the bare-selector composer and the store lock),
+107 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
+block-to-line reconstruction, the native-summary completion path, the
+bare-selector composer and the store lock),
 plus the raw suite, the data audit and the page-side boundary rule in
 `tests/page-text.test.js`. Verified by reading the installed CLI (`orca 1.4.304`):
 `orca automations create|edit|remove|list|show|trigger-options --help`, and

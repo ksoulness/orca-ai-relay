@@ -83,6 +83,13 @@ changes unless a config says so:
   message it has scrolled away as unformatted text, it reports the lines its own
   blocks and `<br>`s imply instead, and the trial joins those with one newline
   each: no item is glued to its neighbour and no line break is invented.
+- **a second, narrow completion mode** — for a page whose own assistant refuses
+  the marker but renders a summary card of its own, a destination can be switched
+  to `native-summary` completion: nothing is appended to the question, the anchor
+  is the turn that newly appeared after a recorded baseline, and the answer only
+  counts when exactly one card of the expected shape belongs to that turn. It is
+  opt-in per destination, it never treats an ordinary unmarked answer as finished,
+  and the marker stays the default everywhere else.
 
 Two page shapes need one extra key each: `composer.selector` for a message box
 with no accessible role or name at all, and `send.selector` for a page that only

@@ -367,8 +367,18 @@ generation only where a pending state was actually observed across minutes:
 - `Hark`'s polls were pending for the reason given above — the marker never
   arrived at all — which is a refusal, not a slow answer.
 
-The offline suites were re-run after these changes: 98 tracked cases, 59 raw
+The offline suites were re-run after these changes: 107 tracked cases, 59 raw
 cases, the data audit and the nine page-text cases under node, all passing.
+
+The native-summary mode added for one page is covered the same way, with the page
+faked: nothing is appended to the question, the anchor is the turn beyond the
+recorded baseline (so an identical earlier question is not mistaken for it), a
+card with the expected sections is delivered with its list boundaries intact, and
+a short "done" bubble, a stale card, a duplicate card, a card with a missing item,
+a later user turn and an edited anchor are each refused without delivering. The
+read-only preflight against the real page before any send resolved the tab, the
+conversation and the card as `{6, 2}` items, and confirmed the prompt file was the
+question byte for byte with nothing appended and the page untouched.
 
 ## Provenance
 

@@ -101,7 +101,11 @@ function New-PageModel {
         [string]$SendDetail = '',
         # Which user turn each answer belongs to, when a page renders one
         # answer as several assistant bubbles.
-        [object[]]$AnswerTurns = @()
+        [object[]]$AnswerTurns = @(),
+        # Structural summary cards the page rendered, each
+        # `{ turn, title, lists }`, for a destination that completes on a native
+        # summary instead of a marker.
+        [object[]]$SummaryCards = @()
     )
     $doc = [ordered]@{
         turns    = @($Turns)
@@ -110,6 +114,7 @@ function New-PageModel {
         streaming = $Streaming
     }
     if ($AnswerTurns.Count -gt 0) { $doc['answerTurns'] = @($AnswerTurns) }
+    if ($SummaryCards.Count -gt 0) { $doc['summaryCards'] = @($SummaryCards) }
     if ($SendStatus -ne 'ok' -or -not [string]::IsNullOrWhiteSpace($SendDetail)) {
         $doc['send'] = [ordered]@{ status = $SendStatus; detail = $SendDetail }
     }
@@ -292,6 +297,41 @@ function New-TrackedConfigPath {
     $path = Join-Path ([System.IO.Path]::GetTempPath()) ("tracked-cfg-{0}.json" -f ([guid]::NewGuid().ToString('n')))
     [System.IO.File]::WriteAllText($path, ($doc | ConvertTo-Json -Depth 16), [System.Text.UTF8Encoding]::new($false))
     return $path
+}
+
+# A destination that completes on the page's own summary instead of a marker:
+# nothing is appended to the question, and the expected card carries six items
+# and then two, in that order.
+function New-NativeSummaryConfigPath {
+    param(
+        [string]$StorePath,
+        [int[]]$ExpectedLists = @(6, 2),
+        [scriptblock]$ExtraMutation
+    )
+    # Bind both values to locals first: inside the mutation below, `$Mutate`
+    # would otherwise resolve to New-TrackedConfigPath's own parameter, which is
+    # that very scriptblock, and the call would recurse until the stack ends.
+    $extra = $ExtraMutation
+    $lists = @($ExpectedLists)
+    return (New-TrackedConfigPath -StorePath $StorePath -Mutate {
+            param($doc)
+            $doc.targets.Dot.observe | Add-Member -NotePropertyName 'completion' -NotePropertyValue 'native-summary' -Force
+            $doc.targets.Dot.observe | Add-Member -NotePropertyName 'summary' -NotePropertyValue ([pscustomobject]@{ expectedLists = $lists }) -Force
+            if ($extra) { & $extra $doc }
+        })
+}
+
+# The card a native-summary destination must see, as the page would report it.
+function New-SummaryCard {
+    param(
+        [int]$Turn = 1,
+        [int]$FirstSectionItems = 6,
+        [int]$SecondSectionItems = 2,
+        [string]$Title = 'summary'
+    )
+    $first = @(1..$FirstSectionItems | ForEach-Object { "section one item $_" })
+    $second = @(1..$SecondSectionItems | ForEach-Object { "section two item $_" })
+    return [pscustomobject]@{ turn = $Turn; title = $Title; lists = @($first, $second) }
 }
 
 function New-StartArguments {
@@ -1720,6 +1760,211 @@ Test-Case 'cli: plan needs a request id and says nothing was created' {
     $entry = Join-Path $repoRoot 'scripts/Relay-Tracked.ps1'
     $output = & pwsh -NoProfile -File $entry -ConfigPath $path -Mode plan 2>&1
     Assert-Equal 2 $LASTEXITCODE (($output | ForEach-Object { [string]$_ }) -join ' ')
+}
+
+# ------------------------------------- native summary completion (opt-in) ----
+
+$script:NativeBody = 'Synthetic question.'
+$script:NativeOlderTurn = 'an older question that stays in the conversation'
+
+function New-NativeStartedRequest {
+    <# Starts one native-summary request: baseline read first, then the read in
+       which the new question turn has appeared. #>
+    param([string]$StorePath, [string]$ConfigPath, $Fake, [string[]]$Sections = @())
+    $cfg = Get-TrackingConfig -Path $ConfigPath
+    $pages = @(
+        (New-PageModel -Turns @($script:NativeOlderTurn)),
+        (New-PageModel -Turns @($script:NativeOlderTurn, $script:NativeBody) -Answers @('done') -AnswerTurns @(1))
+    )
+    $fakeWithPages = New-TrackedFake -Pages $pages
+    $startArgs = New-StartArguments -Config $cfg -Orca $fakeWithPages -StorePath $StorePath -Body $script:NativeBody -Send
+    $started = Start-TrackedRequest @startArgs
+    return [pscustomobject]@{ config = $cfg; fake = $fakeWithPages; result = $started }
+}
+
+Test-Case 'config: native-summary needs its expected shape, and the two modes are exclusive' {
+    $dir = New-TempDir
+    $path = New-TrackedConfigPath -StorePath $dir -Mutate {
+        param($doc)
+        $doc.targets.Dot.observe | Add-Member -NotePropertyName 'completion' -NotePropertyValue 'native-summary' -Force
+    }
+    [void](Assert-Fails { Get-TrackingConfig -Path $path } 'RLY403')
+
+    $bad = New-TrackedConfigPath -StorePath $dir -Mutate {
+        param($doc)
+        $doc.targets.Dot.observe | Add-Member -NotePropertyName 'completion' -NotePropertyValue 'guess' -Force
+    }
+    [void](Assert-Fails { Get-TrackingConfig -Path $bad } 'RLY403')
+
+    $bothModes = New-TrackedConfigPath -StorePath $dir -Mutate {
+        param($doc)
+        $doc.targets.Dot.observe | Add-Member -NotePropertyName 'summary' -NotePropertyValue ([pscustomobject]@{ expectedLists = @(6, 2) }) -Force
+    }
+    $message = Assert-Fails { Get-TrackingConfig -Path $bothModes } 'RLY403'
+    Assert-Contains $message 'marker'
+
+    $unknownKey = New-NativeSummaryConfigPath -StorePath $dir -ExtraMutation {
+        param($doc)
+        $doc.targets.Dot.observe.summary | Add-Member -NotePropertyName 'requiredTitle' -NotePropertyValue 'x' -Force
+    }
+    [void](Assert-Fails { Get-TrackingConfig -Path $unknownKey } 'RLY115')
+
+    $good = Get-TrackingConfig -Path (New-NativeSummaryConfigPath -StorePath $dir)
+    $dot = @($good.targets | Where-Object { $_.name -eq 'Dot' })[0]
+    Assert-Equal 'native-summary' $dot.observe.completion
+    Assert-Equal '6,2' (@($dot.observe.expectedLists) -join ',')
+}
+
+Test-Case 'native start: nothing is appended and the new question turn is our anchor' {
+    $dir = New-TempDir
+    $started = New-NativeStartedRequest -StorePath $dir -ConfigPath (New-NativeSummaryConfigPath -StorePath $dir)
+    Assert-Equal 'sent' $started.result.state
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal '' $record.marker 'no marker is created for this mode'
+    $prompt = [System.IO.File]::ReadAllText($record.promptFile)
+    Assert-Equal $script:NativeBody $prompt 'the question goes out exactly as written'
+    Assert-False ($prompt -match 'RELAY') 'nothing marker-like is appended'
+    Assert-Equal 1 $record.anchor.turnIndex 'the anchor is the newly appeared turn'
+    Assert-Equal 1 $record.anchor.baselineTurnCount 'the baseline was read before the send'
+    Assert-Equal 'native-summary' $record.completionMode
+    Assert-Equal '6,2' (@($record.summaryExpectation) -join ',')
+    # The identical question already in the conversation must never be the anchor.
+    Assert-Equal 1 (Get-TrackedCalls 'fill ').Count
+}
+
+Test-Case 'native start: the same question already present is not mistaken for ours' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-NativeSummaryConfigPath -StorePath $dir)
+    # The baseline already holds one identical question; the send adds a second.
+    $fake = New-TrackedFake -Pages @(
+        (New-PageModel -Turns @($script:NativeBody)),
+        (New-PageModel -Turns @($script:NativeBody, $script:NativeBody) -Answers @('old', 'done') -AnswerTurns @(0, 1))
+    )
+    $startArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Body $script:NativeBody -Send
+    $result = Start-TrackedRequest @startArgs
+    Assert-Equal 'sent' $result.state
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 1 $record.anchor.turnIndex 'the turn after the baseline is ours, not the identical one before it'
+}
+
+Test-Case 'native start: no new turn is an uncertain dispatch, and two are refused' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-NativeSummaryConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(
+        (New-PageModel -Turns @($script:NativeOlderTurn)),
+        (New-PageModel -Turns @($script:NativeOlderTurn))
+    )
+    $startArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Body $script:NativeBody -Send
+    [void](Assert-Fails { Start-TrackedRequest @startArgs } 'RLY431')
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 'uncertain_dispatch' $record.state
+    Assert-Equal 1 (Get-TrackedCalls 'keypress').Count 'never resent'
+
+    $dir2 = New-TempDir
+    $cfg2 = Get-TrackingConfig -Path (New-NativeSummaryConfigPath -StorePath $dir2)
+    $fake2 = New-TrackedFake -Pages @(
+        (New-PageModel -Turns @($script:NativeOlderTurn)),
+        (New-PageModel -Turns @($script:NativeOlderTurn, $script:NativeBody, $script:NativeBody))
+    )
+    $startArgs2 = New-StartArguments -Config $cfg2 -Orca $fake2 -StorePath $dir2 -Body $script:NativeBody -Send
+    [void](Assert-Fails { Start-TrackedRequest @startArgs2 } 'RLY428')
+    Assert-Equal 'failed' (Get-TestRecord -StorePath $dir2 -RequestId 'req-synthetic-1').state
+}
+
+Test-Case 'native tick: a complete card is delivered with its sections intact' {
+    $dir = New-TempDir
+    $started = New-NativeStartedRequest -StorePath $dir -ConfigPath (New-NativeSummaryConfigPath -StorePath $dir)
+    $fake = $started.fake
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:NativeOlderTurn, $script:NativeBody) `
+            -Answers @('done') -AnswerTurns @(1) `
+            -SummaryCards @(New-SummaryCard -Turn 1) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'delivered' $tick.state
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $delivered = [System.IO.File]::ReadAllText($record.replies.answerPath)
+    $expected = "done`n`n" + ((1..6 | ForEach-Object { "section one item $_" }) -join "`n") + "`n`n" + ((1..2 | ForEach-Object { "section two item $_" }) -join "`n")
+    Assert-Equal $expected $delivered 'the reply, then each section on its own lines'
+    Assert-Equal '6,2' (@($record.collect.summaryLists) -join ',')
+    Assert-Equal 'native_summary_and_page_signal' $record.collect.reason
+    Assert-Equal 1 (Get-TrackedCalls 'orchestration reply').Count 'handed back once, on the originating message'
+}
+
+Test-Case 'native tick: a short "done" bubble with no card is never completion' {
+    $dir = New-TempDir
+    $started = New-NativeStartedRequest -StorePath $dir -ConfigPath (New-NativeSummaryConfigPath -StorePath $dir)
+    $fake = $started.fake
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:NativeOlderTurn, $script:NativeBody) -Answers @('done') -AnswerTurns @(1) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'sent' $tick.state
+    Assert-Contains $tick.note 'no_summary_card'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'native tick: a stale card, a duplicate card and a wrong shape are all refused' {
+    # A card belonging to another turn is stale, not ours.
+    $dir = New-TempDir
+    $started = New-NativeStartedRequest -StorePath $dir -ConfigPath (New-NativeSummaryConfigPath -StorePath $dir)
+    $fake = $started.fake
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:NativeOlderTurn, $script:NativeBody) -Answers @('done') -AnswerTurns @(1) `
+            -SummaryCards @(New-SummaryCard -Turn 0) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Contains $tick.note 'no_summary_card'
+
+    # Two cards for our turn are ambiguous, never concatenated.
+    $dir2 = New-TempDir
+    $started2 = New-NativeStartedRequest -StorePath $dir2 -ConfigPath (New-NativeSummaryConfigPath -StorePath $dir2)
+    $fake2 = $started2.fake
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:NativeOlderTurn, $script:NativeBody) -Answers @('done') -AnswerTurns @(1) `
+            -SummaryCards @((New-SummaryCard -Turn 1), (New-SummaryCard -Turn 1 -Title 'again')) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick2 = @(Invoke-TrackingTick -Config $started2.config -RequestId 'req-synthetic-1' -StorePath $dir2 -Orca $fake2 -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Contains $tick2.note 'several_summary_cards'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+
+    # A card missing one of its expected items is not complete either.
+    $dir3 = New-TempDir
+    $started3 = New-NativeStartedRequest -StorePath $dir3 -ConfigPath (New-NativeSummaryConfigPath -StorePath $dir3)
+    $fake3 = $started3.fake
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:NativeOlderTurn, $script:NativeBody) -Answers @('done') -AnswerTurns @(1) `
+            -SummaryCards @(New-SummaryCard -Turn 1 -FirstSectionItems 5) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick3 = @(Invoke-TrackingTick -Config $started3.config -RequestId 'req-synthetic-1' -StorePath $dir3 -Orca $fake3 -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Contains $tick3.note 'summary_item_count_mismatch'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'native tick: a later user turn supersedes, and an edited anchor is manual intervention' {
+    $dir = New-TempDir
+    $started = New-NativeStartedRequest -StorePath $dir -ConfigPath (New-NativeSummaryConfigPath -StorePath $dir)
+    $fake = $started.fake
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:NativeOlderTurn, $script:NativeBody, 'someone else wrote after us') -Answers @('done') -AnswerTurns @(1) `
+            -SummaryCards @(New-SummaryCard -Turn 1) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'superseded' $tick.state
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+
+    $dir2 = New-TempDir
+    $started2 = New-NativeStartedRequest -StorePath $dir2 -ConfigPath (New-NativeSummaryConfigPath -StorePath $dir2)
+    $fake2 = $started2.fake
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:NativeOlderTurn, 'an edited question') -Answers @('done') -AnswerTurns @(1) `
+            -SummaryCards @(New-SummaryCard -Turn 1) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick2 = @(Invoke-TrackingTick -Config $started2.config -RequestId 'req-synthetic-1' -StorePath $dir2 -Orca $fake2 -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'manual_intervention' $tick2.state
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'native tick: a live request still owns its conversation' {
+    $dir = New-TempDir
+    $started = New-NativeStartedRequest -StorePath $dir -ConfigPath (New-NativeSummaryConfigPath -StorePath $dir)
+    $second = New-StartArguments -Config $started.config -Orca $started.fake -StorePath $dir -Body $script:NativeBody -Send
+    $second.RequestId = 'req-synthetic-2'
+    $message = Assert-Fails { Start-TrackedRequest @second } 'RLY421'
+    Assert-Contains $message 'req-synthetic-1'
 }
 
 Write-Host ''

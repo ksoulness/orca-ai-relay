@@ -113,8 +113,13 @@ function New-TrackedPrompt {
       The exact text that goes to the page: the operator's question, unchanged,
       plus the marker instruction. The answer is matched by the marker alone, so
       the question text itself may repeat or be reused without ambiguity.
+
+      `-NoInstruction` is for the destinations that complete on the page's own
+      summary instead: nothing is appended there, because the whole point of that
+      mode is that the page refuses a marker and must not be asked for one.
     #>
-    param([Parameter(Mandatory)][string]$Body, [Parameter(Mandatory)][string]$Marker, [string]$Instruction)
+    param([Parameter(Mandatory)][string]$Body, [Parameter(Mandatory)][AllowEmptyString()][string]$Marker, [string]$Instruction, [switch]$NoInstruction)
+    if ($NoInstruction) { return $Body }
     if ([string]::IsNullOrWhiteSpace($Instruction)) { $Instruction = $script:DefaultTrackingInstruction }
     if ($Instruction -notmatch '\{marker\}') {
         throw (New-RelayFailure 'RLY401' 'tracking.instruction must contain the literal {marker} placeholder; without it the answer could never be matched to this request')
@@ -122,6 +127,25 @@ function New-TrackedPrompt {
     $instructionText = $Instruction.Replace('{marker}', $Marker)
     $trimmed = $Body.TrimEnd()
     return ($trimmed + "`n`n" + $instructionText)
+}
+
+function ConvertTo-TrackingComparableText {
+    <#
+      One question, in the form two renders of it can be compared.
+
+      A page may wrap, re-space or re-break the same sentence between the moment
+      it was sent and the moment it is read back, so "the turn we typed" is
+      compared on its content rather than on its raw bytes: line endings
+      normalised, runs of spaces and tabs collapsed, and each line trimmed. What
+      it does not do is drop or reorder words, so a different question can never
+      match, and an identical question elsewhere in the conversation only matches
+      where it already was.
+    #>
+    param([AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    $normalised = ([string]$Text).Replace("`r`n", "`n").Replace("`r", "`n")
+    $lines = @($normalised -split "`n" | ForEach-Object { (($_ -replace '[ \t]+', ' ').Trim()) })
+    return (($lines -join "`n").Trim())
 }
 
 function Get-TrackingStorePath {
@@ -420,10 +444,38 @@ function ConvertTo-TrackingPageModel {
     }
     if ($answerTurns.Count -ne $answers.Count) { $answerTurns.Clear() }
 
+    # Structural summaries the page rendered for a turn, when it renders any.
+    # Each card is `{ turn, title, lists }`, where `turn` is the user turn the
+    # card belongs to and `lists` is the ordered content of every list on the
+    # card's face. A page that never renders one simply returns nothing here,
+    # and a destination that does not use native-summary completion ignores it.
+    $summaryCards = New-Object System.Collections.Generic.List[object]
+    foreach ($item in @(Get-RelayField $doc 'summaryCards')) {
+        if ($null -eq $item) { continue }
+        $turn = -1
+        $turnRaw = Get-RelayField $item 'turn'
+        if ($null -ne $turnRaw) { [void][int]::TryParse([string]$turnRaw, [ref]$turn) }
+        $lists = New-Object System.Collections.Generic.List[object]
+        foreach ($list in @(Get-RelayField $item 'lists')) {
+            $items = New-Object System.Collections.Generic.List[string]
+            foreach ($entry in @($list)) {
+                if ($null -eq $entry) { continue }
+                $items.Add((ConvertTo-TrackingMessageText -Value $entry))
+            }
+            $lists.Add(@($items.ToArray()))
+        }
+        $summaryCards.Add([pscustomobject]@{
+                turn  = $turn
+                title = [string](Get-RelayField $item 'title')
+                lists = @($lists.ToArray())
+            })
+    }
+
     return [pscustomobject]@{
         turns        = @($turns.ToArray())
         answers      = @($answers.ToArray())
         answerTurns  = @($answerTurns.ToArray())
+        summaryCards = @($summaryCards.ToArray())
         complete     = if ($null -eq $complete) { $null } else { [bool]$complete }
         streaming    = if ($null -eq $streaming) { $null } else { [bool]$streaming }
         sendStatus   = $sendStatus
@@ -485,13 +537,22 @@ function New-TrackingRecord {
         [Parameter(Mandatory)]$Target,
         [Parameter(Mandatory)][string]$RequestId,
         [Parameter(Mandatory)][string]$Fingerprint,
-        [Parameter(Mandatory)][string]$Marker,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Marker,
         [Parameter(Mandatory)][string]$PromptPath,
         [Parameter(Mandatory)][string]$Body,
         [Parameter(Mandatory)][string]$PageId,
         $Origin,
         [int]$DeadlineMs,
         [int]$LateGraceMs,
+        # How this request is decided complete. `marker` (the default) needs the
+        # marker line; `native-summary` needs a structurally complete card the
+        # page rendered for our own turn, and never appends anything to the
+        # question. The record keeps its own copy of both, so a later tick
+        # validates the request against what was sent rather than against a
+        # config somebody may have edited since.
+        [string]$CompletionMode = 'marker',
+        [int[]]$ExpectedLists = @(),
+        [int]$BaselineTurnCount = -1,
         [datetime]$Now = (Get-Date)
     )
     $deadline = $Now.AddMilliseconds($DeadlineMs)
@@ -505,6 +566,8 @@ function New-TrackingRecord {
         pageId                  = $PageId
         conversationFingerprint = $Fingerprint
         marker                  = $Marker
+        completionMode          = $CompletionMode
+        summaryExpectation      = @($ExpectedLists)
         promptFile              = $PromptPath
         bodyChars               = $Body.Length
         bodyHash                = (Get-TrackingTextHash $Body)
@@ -518,6 +581,7 @@ function New-TrackingRecord {
             turnIndex   = -1
             turnHash    = ''
             confirmedAt = ''
+            baselineTurnCount = $BaselineTurnCount
         }
         send                    = [pscustomobject]@{
             attempts     = 0
@@ -534,6 +598,8 @@ function New-TrackingRecord {
             hasSignal     = $false
             streaming     = $null
             lateReads     = 0
+            summaryCards  = 0
+            summaryLists  = @()
         }
         replies                 = [pscustomobject]@{
             answerPath  = ''
@@ -664,15 +730,48 @@ function Get-TrackingConfig {
         if ($null -eq $observe) {
             throw (New-RelayFailure 'RLY402' "destination '$name' has no observe block; the tracked trial needs observe.readExpression for that page, and a destination without one is refused rather than guessed")
         }
-        Assert-RelayAllowedKeys -Object $observe -Allowed @('readExpression', 'conversationRegex', 'conversationGroup') -Where "observe of '$name'"
+        Assert-RelayAllowedKeys -Object $observe -Allowed @('readExpression', 'conversationRegex', 'conversationGroup', 'completion', 'summary') -Where "observe of '$name'"
         $readExpression = [string](Get-RelayField $observe 'readExpression')
         if ([string]::IsNullOrWhiteSpace($readExpression)) {
             throw (New-RelayFailure 'RLY402' "destination '$name' observe.readExpression is required: a page-context expression that returns that conversation's turns and answers")
         }
+
+        # How completion is decided for this destination. `marker` is the default
+        # and the only mode the rest of this document assumes: the question
+        # carries a marker line and the answer must end with it. `native-summary`
+        # is the narrow opt-in for a page whose own assistant refuses that marker
+        # but renders a structural summary card of its own; see
+        # "Native summary completion" below. It never appends anything to the
+        # question and it never treats an ordinary answer as finished.
+        $completionMode = [string](Get-RelayField $observe 'completion')
+        if ([string]::IsNullOrWhiteSpace($completionMode)) { $completionMode = 'marker' }
+        if ($completionMode -notin @('marker', 'native-summary')) {
+            throw (New-RelayFailure 'RLY403' "destination '$name' observe.completion '$completionMode' is not one of marker, native-summary")
+        }
+        $summaryNode = Get-RelayField $observe 'summary'
+        Assert-RelayAllowedKeys -Object $summaryNode -Allowed @('expectedLists') -Where "observe.summary of '$name'"
+        $expectedLists = @()
+        foreach ($count in @(Get-RelayField $summaryNode 'expectedLists')) {
+            if ($null -eq $count) { continue }
+            $number = 0
+            if (-not [int]::TryParse([string]$count, [ref]$number) -or $number -le 0) {
+                throw (New-RelayFailure 'RLY403' "destination '$name' observe.summary.expectedLists must be positive item counts")
+            }
+            $expectedLists += $number
+        }
+        if ($completionMode -eq 'native-summary' -and $expectedLists.Count -eq 0) {
+            throw (New-RelayFailure 'RLY403' "destination '$name' completes on a native summary, so observe.summary.expectedLists must give the ordered item count of every section its card must carry")
+        }
+        if ($completionMode -eq 'marker' -and $expectedLists.Count -gt 0) {
+            throw (New-RelayFailure 'RLY403' "destination '$name' carries observe.summary but completes on the marker; the two are separate modes, choose one")
+        }
+
         $target | Add-Member -NotePropertyName 'observe' -NotePropertyValue ([pscustomobject]@{
                 readExpression    = $readExpression
                 conversationRegex = [string](Get-RelayField $observe 'conversationRegex')
                 conversationGroup = [int](Get-RelayField $observe 'conversationGroup')
+                completion        = $completionMode
+                expectedLists     = @($expectedLists)
             })
     }
 
@@ -849,6 +948,100 @@ function Test-TrackingCompletion {
     if ($signalComplete -or $seen -gt $SettleTicks) {
         $result.complete = $true
         $result.reason = if ($signalComplete) { 'page_signal_and_marker' } else { 'marker_and_quiescence' }
+        return $result
+    }
+    $result.reason = 'waiting_for_stability'
+    return $result
+}
+
+function Test-TrackingNativeSummary {
+    <#
+      Decides whether our own turn has a structurally complete native summary.
+
+      This is the narrow alternative to the marker, for a page whose own
+      assistant refuses to echo a marker but does render a summary card of its
+      own after the answer. It counts only when every one of these holds:
+
+        - exactly one card belongs to our turn (the recorded anchor index);
+        - the card has exactly the sections this request expects, in order;
+        - every section has exactly the expected number of items, none of them
+          blank (so a heading-only or half-rendered card is not complete);
+        - the page either reports its own completion signal, or the same card
+          has been read unchanged for `settleTicks` extra reads.
+
+      What it deliberately does not accept: a short "done" bubble with no card, a
+      card that belongs to an earlier turn (stale), two cards for one turn
+      (ambiguous), or any page that merely stopped talking.
+    #>
+    param(
+        [Parameter(Mandatory)]$Record,
+        [Parameter(Mandatory)]$Model,
+        [Parameter(Mandatory)][int]$AnchorTurnIndex,
+        [int[]]$ExpectedLists = @(),
+        [int]$SettleTicks = 1
+    )
+    $cards = @(@(Get-RelayField $Model 'summaryCards') | Where-Object { $null -ne $_ -and [int](Get-RelayField $_ 'turn') -eq $AnchorTurnIndex })
+    $result = [pscustomobject]@{
+        complete      = $false
+        reason        = ''
+        text          = ''
+        hash          = ''
+        seeded        = $false
+        seenTicks     = 0
+        segmentCount  = 0
+        segmentHashes = @()
+        cardCount     = $cards.Count
+        listCounts    = @()
+    }
+    if ($cards.Count -eq 0) { $result.reason = 'no_summary_card'; return $result }
+    if ($cards.Count -gt 1) { $result.reason = 'several_summary_cards'; return $result }
+
+    $lists = @(Get-RelayField $cards[0] 'lists')
+    $result.listCounts = @($lists | ForEach-Object { @($_).Count })
+    if ($ExpectedLists.Count -eq 0) { $result.reason = 'no_expected_summary_shape'; return $result }
+    if ($lists.Count -ne $ExpectedLists.Count) { $result.reason = 'summary_section_count_mismatch'; return $result }
+    for ($i = 0; $i -lt $lists.Count; $i++) {
+        $items = @($lists[$i])
+        if ($items.Count -ne $ExpectedLists[$i]) { $result.reason = 'summary_item_count_mismatch'; return $result }
+        foreach ($item in $items) {
+            if ([string]::IsNullOrWhiteSpace([string]$item)) { $result.reason = 'summary_item_empty'; return $result }
+        }
+    }
+
+    # What a reader sees for this turn: the assistant bubbles of the turn, then
+    # each section of the card with its items on their own lines and a blank line
+    # between sections. Boundaries are kept; nothing is re-ordered or trimmed away.
+    $parts = New-Object System.Collections.Generic.List[string]
+    $answers = @(Get-RelayField $Model 'answers')
+    $answerTurns = @(Get-RelayField $Model 'answerTurns')
+    if ($answerTurns.Count -eq $answers.Count) {
+        for ($i = 0; $i -lt $answers.Count; $i++) {
+            if ($null -eq $answerTurns[$i]) { continue }
+            if ([int]$answerTurns[$i] -ne $AnchorTurnIndex) { continue }
+            $text = [string]$answers[$i]
+            if (-not [string]::IsNullOrWhiteSpace($text)) { $parts.Add($text.Trim()) }
+        }
+    }
+    foreach ($list in $lists) {
+        $lines = @(@($list) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne '' })
+        if ($lines.Count -gt 0) { $parts.Add(($lines -join "`n")) }
+    }
+    $text = ($parts -join "`n`n").Trim()
+    $hash = Get-TrackingTextHash $text
+    $previousHash = [string](Get-TrackedPath $Record 'collect.candidateHash')
+    $seen = [int](Get-TrackedPath $Record 'collect.seenTicks')
+    if ($hash -eq $previousHash) { $seen = $seen + 1 } else { $seen = 1 }
+    $result.hash = $hash
+    $result.seenTicks = $seen
+    $result.text = $text
+    $result.seeded = $true
+
+    if ($null -ne (Get-RelayField $Model 'streaming') -and [bool](Get-RelayField $Model 'streaming')) { $result.reason = 'page_reports_streaming'; return $result }
+    $signal = Get-RelayField $Model 'complete'
+    if ($null -ne $signal -and -not [bool]$signal) { $result.reason = 'page_reports_incomplete'; return $result }
+    if (($null -ne $signal -and [bool]$signal) -or $seen -gt $SettleTicks) {
+        $result.complete = $true
+        $result.reason = if ($null -ne $signal -and [bool]$signal) { 'native_summary_and_page_signal' } else { 'native_summary_and_quiescence' }
         return $result
     }
     $result.reason = 'waiting_for_stability'
@@ -1159,6 +1352,16 @@ function Start-TrackedRequest {
         throw (New-RelayFailure 'RLY030' 'source orchestration needs the original message id (--message-id) so the answer returns to its requester')
     }
 
+    # Which completion this destination uses decides what is typed and how the
+    # send is proven. `native-summary` appends nothing at all and proves the send
+    # by finding one newly appeared turn whose text is this question, measured
+    # against a baseline taken before the send, so an identical question that
+    # already existed in the conversation can never be mistaken for ours.
+    $observeNode = Get-RelayField $target 'observe'
+    $completionMode = [string](Get-RelayField $observeNode 'completion')
+    if ([string]::IsNullOrWhiteSpace($completionMode)) { $completionMode = 'marker' }
+    $expectedLists = @(Get-RelayField $observeNode 'expectedLists' | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ })
+
     $storePathResolved = if ([string]::IsNullOrWhiteSpace($StorePath)) { Get-TrackingStorePath -Config $Config } else { [System.IO.Path]::GetFullPath($StorePath) }
     $storeLock = Enter-TrackingStoreLock -StorePath $storePathResolved
     try {
@@ -1171,8 +1374,23 @@ function Start-TrackedRequest {
         throw (New-RelayFailure 'RLY421' ("this conversation already has an outstanding tracked request ({0}, state {1}); finish or abandon it before sending another, so replies cannot be mixed up" -f [string](Get-RelayField $first 'id'), [string](Get-RelayField $first 'state')))
     }
 
-    $marker = New-TrackingMarker -Prefix ([string](Get-RelayField $Config 'markerPrefix')) -Bytes $MarkerBytes
-    $prompt = New-TrackedPrompt -Body $Body -Marker $marker -Instruction ([string](Get-RelayField $Config 'instruction'))
+    $isNativeSummary = ($completionMode -eq 'native-summary')
+    $marker = if ($isNativeSummary) { '' } else { New-TrackingMarker -Prefix ([string](Get-RelayField $Config 'markerPrefix')) -Bytes $MarkerBytes }
+    $prompt = if ($isNativeSummary) {
+        New-TrackedPrompt -Body $Body -Marker '' -NoInstruction
+    }
+    else {
+        New-TrackedPrompt -Body $Body -Marker $marker -Instruction ([string](Get-RelayField $Config 'instruction'))
+    }
+
+    # Baseline identity for the native path: how many user turns exist right now,
+    # read before anything is typed.
+    $baselineTurnCount = -1
+    if ($isNativeSummary) {
+        $preRead = [string](Get-RelayField $observeNode 'readExpression')
+        $preModel = Read-TrackingPageModel -Orca $Orca -PageId $binding.pageId -ReadExpression $preRead
+        $baselineTurnCount = @($preModel.turns).Count
+    }
     $id = if ([string]::IsNullOrWhiteSpace($RequestId)) { 'req-' + [guid]::NewGuid().ToString('n').Substring(0, 20) } else { $RequestId }
 
     $promptDir = Join-Path $storePathResolved 'prompts'
@@ -1184,7 +1402,8 @@ function Start-TrackedRequest {
     $record = New-TrackingRecord -Config $Config -Target $target -RequestId $id -Fingerprint $binding.fingerprint `
         -Marker $marker -PromptPath $promptPath -Body $Body -PageId $binding.pageId `
         -Origin $origin -DeadlineMs ([int](Get-RelayField $Config 'deadlineMs')) `
-        -LateGraceMs ([int](Get-RelayField $Config 'lateGraceMs')) -Now $Now
+        -LateGraceMs ([int](Get-RelayField $Config 'lateGraceMs')) -Now $Now `
+        -CompletionMode $completionMode -ExpectedLists $expectedLists -BaselineTurnCount $baselineTurnCount
     Add-TrackingEvent -Record $record -Code 'planned' -Detail ("destination {0}, conversation bound" -f [string](Get-RelayField $target 'name')) -Now $Now
 
     $storeRequests = @(Get-RelayField $store 'requests')
@@ -1266,21 +1485,41 @@ function Start-TrackedRequest {
     }
     Set-TrackedPath -Record $record -Path 'send.verifiedEmpty' -Value $true
 
-    # Confirm the exact user turn: the page's own record of our message has to
-    # carry this request's marker. Polling covers a page that renders late.
+    # Confirm the exact user turn. Two ways to know it is ours:
+    #   marker         - the page's own record of our message carries this
+    #                    request's marker (the default, unchanged);
+    #   native-summary - nothing was appended, so identity comes from the
+    #                    baseline: exactly one turn beyond the recorded count
+    #                    whose text is this question. An identical question that
+    #                    was already in the conversation sits at or below that
+    #                    count and can never be picked.
+    # Polling covers a page that renders late.
     $model = $null
     $elapsed = 0
     $turnsFound = 0
     $anchor = -1
+    $bodyComparable = ConvertTo-TrackingComparableText -Text $Body
     $readExpression = [string](Get-TrackedPath $target 'observe.readExpression')
     while ($true) {
         $model = Read-TrackingPageModel -Orca $Orca -PageId $binding.pageId -ReadExpression $readExpression
         if ($model.sendStatus -ne 'ok') { break }
         $turns = @($model.turns)
-        for ($i = 0; $i -lt $turns.Count; $i++) {
-            if ([string]$turns[$i] -and ([string]$turns[$i]).Contains($marker)) {
-                $turnsFound++
-                $anchor = $i
+        $turnsFound = 0
+        $anchor = -1
+        if ($isNativeSummary) {
+            for ($i = [Math]::Max(0, $baselineTurnCount); $i -lt $turns.Count; $i++) {
+                if ((ConvertTo-TrackingComparableText -Text ([string]$turns[$i])) -ceq $bodyComparable) {
+                    $turnsFound++
+                    $anchor = $i
+                }
+            }
+        }
+        else {
+            for ($i = 0; $i -lt $turns.Count; $i++) {
+                if ([string]$turns[$i] -and ([string]$turns[$i]).Contains($marker)) {
+                    $turnsFound++
+                    $anchor = $i
+                }
             }
         }
         if ($turnsFound -gt 0) { break }
@@ -1298,17 +1537,20 @@ function Start-TrackedRequest {
         throw (New-RelayFailure 'RLY429' ("the page reported send status '{0}'{1}; nothing was resent and no fallback destination was tried" -f $model.sendStatus, $(if ($model.sendDetail) { ": $($model.sendDetail)" } else { '' })))
     }
     if ($turnsFound -eq 0) {
-        Set-TrackingState -Record $record -State 'uncertain_dispatch' -Detail 'marker turn not found after submit' -Now $Now
+        $notFoundDetail = if ($isNativeSummary) { 'no newly appeared turn carries this question after submit' } else { 'marker turn not found after submit' }
+        Set-TrackingState -Record $record -State 'uncertain_dispatch' -Detail $notFoundDetail -Now $Now
         Save-TrackingStore -Path $storePathResolved -Store $store
         throw (New-RelayFailure 'RLY431' 'the sent turn could not be found in the conversation after submit, so the dispatch is uncertain; nothing was resent and no automation is needed yet')
     }
     if ($turnsFound -gt 1) {
-        Set-TrackingState -Record $record -State 'failed' -Detail 'marker appears in more than one user turn' -Now $Now
+        $ambiguousDetail = if ($isNativeSummary) { 'several newly appeared turns carry this exact question' } else { 'marker appears in more than one user turn' }
+        Set-TrackingState -Record $record -State 'failed' -Detail $ambiguousDetail -Now $Now
         Save-TrackingStore -Path $storePathResolved -Store $store
         throw (New-RelayFailure 'RLY428' 'the marker appears in more than one user turn, so this request cannot be told apart from another; nothing was resent')
     }
 
-    Set-TrackingState -Record $record -State 'sent' -Detail 'marker turn confirmed' -Now $Now
+    $sentDetail = if ($isNativeSummary) { 'newly appeared question turn confirmed against the baseline' } else { 'marker turn confirmed' }
+    Set-TrackingState -Record $record -State 'sent' -Detail $sentDetail -Now $Now
     Set-TrackedPath -Record $record -Path 'anchor.turnIndex' -Value $anchor
     Set-TrackedPath -Record $record -Path 'anchor.turnHash' -Value (Get-TrackingTextHash ([string]$model.turns[$anchor]))
     Set-TrackedPath -Record $record -Path 'anchor.confirmedAt' -Value $Now.ToString('o')
@@ -1318,7 +1560,7 @@ function Start-TrackedRequest {
     $plan.state = 'sent'
     $plan.sendConfirmed = $true
     $plan.sendStatus = 'accepted'
-    $plan.note = 'sent once, and the marker turn was confirmed on the page'
+    $plan.note = if ($isNativeSummary) { 'sent once, nothing appended, and the newly appeared question turn was confirmed against the baseline' } else { 'sent once, and the marker turn was confirmed on the page' }
     $plan.delivery = New-TrackingDeliveryPlan -Record $record -ResultsTo ([string](Get-RelayField $Config 'resultsTo'))
     return [pscustomobject]$plan
     }
@@ -1488,10 +1730,36 @@ function Invoke-TrackingTick {
 
         # 3. Which user turn is ours?
         $marker = [string](Get-RelayField $record 'marker')
+        $completionMode = [string](Get-TrackedPath $record 'completionMode')
+        if ([string]::IsNullOrWhiteSpace($completionMode)) { $completionMode = 'marker' }
+        $expectedLists = @(@(Get-TrackedPath $record 'summaryExpectation') | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ })
         $turns = @($model.turns)
         $ours = @()
-        for ($i = 0; $i -lt $turns.Count; $i++) {
-            if ([string]$turns[$i] -and ([string]$turns[$i]).Contains($marker)) { $ours += $i }
+        $anchorHashRecorded = [string](Get-TrackedPath $record 'anchor.turnHash')
+        if ($completionMode -eq 'native-summary') {
+            # Nothing was appended to the question, so the anchor is positional
+            # and hashed: the recorded index, still carrying the same text. When
+            # the send was interrupted before that was recorded, the baseline
+            # count is the only other identity we have, so a single turn beyond it
+            # is accepted there and nowhere else.
+            $recorded = [int](Get-TrackedPath $record 'anchor.turnIndex')
+            if ($recorded -ge 0 -and $recorded -lt $turns.Count) {
+                if ([string]::IsNullOrWhiteSpace($anchorHashRecorded) -or (Get-TrackingTextHash ([string]$turns[$recorded])) -eq $anchorHashRecorded) {
+                    $ours = @($recorded)
+                }
+            }
+            elseif ($state -eq 'sending' -or $state -eq 'planned') {
+                $baseline = [int](Get-TrackedPath $record 'anchor.baselineTurnCount')
+                $bodyComparable = ConvertTo-TrackingComparableText -Text (([System.IO.File]::ReadAllText([string](Get-RelayField $record 'promptFile'))))
+                for ($i = [Math]::Max(0, $baseline); $i -lt $turns.Count; $i++) {
+                    if ((ConvertTo-TrackingComparableText -Text ([string]$turns[$i])) -ceq $bodyComparable) { $ours += $i }
+                }
+            }
+        }
+        else {
+            for ($i = 0; $i -lt $turns.Count; $i++) {
+                if ([string]$turns[$i] -and ([string]$turns[$i]).Contains($marker)) { $ours += $i }
+            }
         }
 
         if ($ours.Count -eq 0) {
@@ -1499,12 +1767,14 @@ function Invoke-TrackingTick {
                 # A crash between the durable "sending" record and the
                 # confirmation: the turn is not on the page, so the send is
                 # unproven. Never resend; report it and let a human decide.
-                Set-TrackingState -Record $record -State 'uncertain_dispatch' -Detail 'recovered a send that was never confirmed; the marker turn is not on the page' -Now $Now
+                $missing = if ($completionMode -eq 'native-summary') { 'the question turn is not on the page' } else { 'the marker turn is not on the page' }
+                Set-TrackingState -Record $record -State 'uncertain_dispatch' -Detail ("recovered a send that was never confirmed; " + $missing) -Now $Now
                 $result.state = 'uncertain_dispatch'
                 $result.note = 'this request was interrupted while sending and its marker turn is not in the conversation, so the dispatch is uncertain; nothing was resent and nothing will be'
             }
             else {
-                Set-TrackingState -Record $record -State 'manual_intervention' -Detail 'the marker turn is no longer in the conversation' -Now $Now
+                $goneDetail = if ($completionMode -eq 'native-summary') { 'the question turn this request was anchored to is gone or was edited' } else { 'the marker turn is no longer in the conversation' }
+                Set-TrackingState -Record $record -State 'manual_intervention' -Detail $goneDetail -Now $Now
                 $result.state = 'manual_intervention'
                 $result.note = 'the question with this request''s marker is gone from the conversation (edited or deleted by hand); the answer is not delivered and the request is closed without resending'
             }
@@ -1549,10 +1819,17 @@ function Invoke-TrackingTick {
         Set-TrackedPath -Record $record -Path 'anchor.turnHash' -Value (Get-TrackingTextHash ([string]$turns[$anchorIndex]))
 
         # 4. Collect.
-        $decision = Test-TrackingCompletion -Record $record -Model $model -Marker $marker -SettleTicks $settleTicks -AnchorTurnIndex $anchorIndex
+        $decision = if ($completionMode -eq 'native-summary') {
+            Test-TrackingNativeSummary -Record $record -Model $model -AnchorTurnIndex $anchorIndex -ExpectedLists $expectedLists -SettleTicks $settleTicks
+        }
+        else {
+            Test-TrackingCompletion -Record $record -Model $model -Marker $marker -SettleTicks $settleTicks -AnchorTurnIndex $anchorIndex
+        }
         Set-TrackedPath -Record $record -Path 'collect.candidateHash' -Value $decision.hash
         Set-TrackedPath -Record $record -Path 'collect.seenTicks' -Value $(if ($decision.seeded) { $decision.seenTicks } else { 0 })
         Set-TrackedPath -Record $record -Path 'collect.reason' -Value $decision.reason
+        Set-TrackedPath -Record $record -Path 'collect.summaryCards' -Value ([int](Get-RelayField $decision 'cardCount'))
+        Set-TrackedPath -Record $record -Path 'collect.summaryLists' -Value @(Get-RelayField $decision 'listCounts')
         Set-TrackedPath -Record $record -Path 'replies.segmentCount' -Value ([int]$decision.segmentCount)
         Set-TrackedPath -Record $record -Path 'replies.segments' -Value @($decision.segmentHashes)
         if ($null -ne $model.streaming) { Set-TrackedPath -Record $record -Path 'collect.streaming' -Value $model.streaming }
@@ -1821,7 +2098,7 @@ Get-TrackingStorePath, Enter-TrackingStoreLock, Exit-TrackingStoreLock, Read-Tra
 Test-TrackingLive, Test-TrackingTerminal, Add-TrackingEvent, Set-TrackingState,
 Get-TrackingConversationFingerprint, Join-TrackingBlocks, ConvertTo-TrackingMessageText, ConvertTo-TrackingPageModel, Read-TrackingPageModel,
 Get-TrackingMarkerReport, Remove-TrackingMarker, Get-TrackingTextHash, New-TrackingRecord,
-Get-TrackingConfig, Resolve-TrackingTab, Test-TrackingCompletion, New-TrackingDeliveryPlan,
+Get-TrackingConfig, Resolve-TrackingTab, Test-TrackingCompletion, Test-TrackingNativeSummary, ConvertTo-TrackingComparableText, New-TrackingDeliveryPlan,
 Format-TrackedCommandArg, Get-TrackingEntryCommand, Get-TrackingPrecheckCommand,
 Get-TrackingAutomationPlan, Read-TrackingAutomationId,
 Invoke-TrackingAutomationCreate, Remove-TrackingAutomation, Start-TrackedRequest, Invoke-TrackingTick,
