@@ -1,0 +1,67 @@
+{
+  "worktree": "all",
+  "targets": {
+    "Dot": {
+      "label": "the general web chat",
+      "urlPrefix": "https://web-dot.example/dots/conversation-alpha",
+      "pageId": "",
+      "worktreeId": "",
+      "composer": {
+        "roleRegex": "^textbox$",
+        "nameRegex": "Message dot",
+        "index": null
+      },
+      "send": {
+        "key": "Enter"
+      },
+      "reply": {
+        "expression": "(() => 'synthetic dot')()",
+        "settleMs": 1,
+        "pollMs": 1,
+        "timeoutMs": 5000
+      }
+    },
+    "gpt": {
+      "label": "a second web chat",
+      "urlPrefix": "https://web-gpt.example/t/thread-nine",
+      "composer": {
+        "roleRegex": "^textbox$",
+        "nameRegex": "Message gpt"
+      },
+      "reply": {
+        "expression": "(() => 'synthetic gpt')()",
+        "settleMs": 1,
+        "pollMs": 1,
+        "timeoutMs": 5000
+      }
+    },
+    "Muse网页": {
+      "label": "the Muse web chat page",
+      "urlPrefix": "https://web-muse.example/chat/session",
+      "composer": {
+        "roleRegex": "^textbox$",
+        "nameRegex": "发消息"
+      },
+      "reply": {
+        "expression": "(() => 'synthetic muse')()",
+        "settleMs": 1,
+        "pollMs": 1,
+        "timeoutMs": 5000
+      }
+    },
+    "Hark": {
+      "label": "a destination whose tab is not open",
+      "urlPrefix": "https://web-hark.example/chat/session",
+      "composer": {
+        "roleRegex": "^textbox$",
+        "nameRegex": "Message Hark"
+      },
+      "reply": {
+        "expression": "(() => 'synthetic hark')()",
+        "settleMs": 1,
+        "pollMs": 1,
+        "timeoutMs": 5000
+      }
+    }
+  }
+}

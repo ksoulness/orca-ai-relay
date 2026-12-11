@@ -1,0 +1,16 @@
+{
+  "id": "00000000-0000-4000-8000-000000000012",
+  "ok": true,
+  "result": {
+    "tab": {
+      "browserPageId": "99999999-9999-4999-8999-999999999998",
+      "index": 2,
+      "url": "https://web-muse.example/chat/session",
+      "title": "Muse",
+      "active": false,
+      "worktreeId": "folder:bbbbbbbb-0000-4000-8000-00000000000b",
+      "loaded": true
+    }
+  },
+  "_meta": { "runtimeId": "00000000-0000-4000-8000-0000000000ff" }
+}
