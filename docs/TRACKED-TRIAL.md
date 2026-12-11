@@ -246,17 +246,51 @@ cannot be described by role and name at all:
 ### Reading text a page has scrolled away from
 
 A virtualised page renders only what is on screen: an off-screen message keeps
-its element but `innerText` comes back empty, while `textContent` still holds
-the words. One measured page did exactly that, and a read expression that used
+its element but `innerText` comes back empty, while `textContent` still holds the
+words. One measured page did exactly that, and a read expression that used
 `innerText` alone reported "the marker turn is gone" and closed a perfectly live
-request as `manual_intervention`. Read with the fallback, and prefer the variant
-that keeps line breaks:
+request as `manual_intervention`.
+
+Falling back to `textContent` fixes that and creates a subtler bug: `textContent`
+has no notion of layout, so it glues neighbouring block elements together with no
+separator at all. On the same page, 70 numbered items came back inside a single
+638-character line. Counting lines then says "131 lines for a 200-item answer",
+which reads like a shortfall when nothing is missing — only the line breaks are.
+Replacing them from the raw source text would be the opposite mistake: source
+whitespace is not layout, and a page that renders one paragraph would be given
+hundreds of line breaks it never showed.
+
+So the rule is: **a block-level box or a `<br>` is a line boundary; ordinary
+whitespace is not.** The page reports each message either as `text` (what it
+rendered) or as `blocks` (the lines its own boundaries still imply), and the
+trial joins those blocks with exactly one newline each:
 
 ```js
-const txt = n => { if (!n) return ''; const a = (n.innerText || '').trim();
-  const b = (n.textContent || '').trim(); if (!a) return b; if (!b) return a;
-  return (b.split('\n').length > a.split('\n').length) ? b : a; };
+// inside observe.readExpression - see templates/page-text.js for the shipped
+// version, which also keeps pre-formatted text and skips hidden nodes
+answers: [...document.querySelectorAll(ANSWER)].map(el => {
+  const rendered = (el.innerText || '').trim();
+  return rendered ? { text: rendered } : { blocks: blocksOf(el) };
+})
 ```
+
+`Join-TrackingBlocks` is the tested half of that contract: one newline per
+reported line, blank blocks dropped, each line trimmed only at its edges, so no
+line and no space is invented. `templates/page-text.js` is the page-side half
+(block display values, `<br>`, `white-space: pre*`, hidden and script nodes) and
+`tests/page-text.test.js` exercises it against a stand-in DOM.
+
+Measured on the same page, read-only, before and after: the identical reply came
+back as 131 non-empty lines with 70 items welded into one line, and after the
+change as 201 lines holding 200 distinct ordered items plus the page's own marker
+line, with no blank line introduced.
+
+That rule also has an honest consequence worth stating: a page that renders its
+whole answer as **one** paragraph (normal white-space, no block boundaries, no
+`<br>`) has no line to give. Its truthful read is one line, so the marker cannot
+be "the last line" there and the trial will not complete on it. Inventing the
+line breaks the page never rendered would hide that; the trial records it as an
+unobserved completion instead.
 
 `conversationRegex` picks the conversation key out of the tab URL (whole match
 if it has no capture group, group 1 otherwise, or the group `conversationGroup`
@@ -417,10 +451,11 @@ any kind was sent to that page.
 The item column is counted, not inferred from line breaks: `Dot`'s reply arrived
 as 131 non-empty lines but 200 distinct ordered indices, because its earliest
 bubble came back through `textContent` with the line breaks collapsed and 70
-items share one long line. Line count is a rendering artefact here, not a
-shortfall, and `DeepSeek` is the mirror case — four of its items repeat their own
-index label inside the text, so a naive index-token count reads 104 while the
-distinct indices are exactly 1..100.
+items shared one long line. That was a rendering artefact, not a shortfall, and
+the boundary-preserving read described above now rebuilds it as 201 lines (200
+items plus the page's own marker line). `DeepSeek` is the mirror case — four of
+its items repeat their own index label inside the text, so a naive index-token
+count reads 104 while the distinct indices are exactly 1..100.
 
 Seven of eight therefore ran the whole path: resolve, one send, marker turn
 confirmed on the page, scheduled collection, one handback with a receipt, exactly
@@ -492,9 +527,10 @@ recorded as an event in the store, not passed off as a scheduled write.
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-94 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
-bare-selector composer and the store lock), plus the raw suite and the data
-audit. Verified by reading the installed CLI (`orca 1.4.304`):
+98 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
+block-to-line reconstruction, the bare-selector composer and the store lock),
+plus the raw suite, the data audit and the page-side boundary rule in
+`tests/page-text.test.js`. Verified by reading the installed CLI (`orca 1.4.304`):
 `orca automations create|edit|remove|list|show|trigger-options --help`, and
 `orca orchestration reply --help` (`--id`, `--body-file`, `--from`).
 

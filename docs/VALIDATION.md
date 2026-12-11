@@ -255,9 +255,32 @@ a short hash of the delivered file. Every delivered answer had exactly one
 (zero marker lines left in any delivered file) and no headings, rules or
 separators. The one number that needs reading twice is `Dot`: its 131 non-empty
 lines are not 131 items — the earliest bubble came back through `textContent`
-with its line breaks collapsed, so 70 items share one long line while the other
-130 lines carry one item each. Counted by item, `Dot` received all 200 requested
-indices in order, so the line count is a rendering artefact and not a shortfall.
+with its line breaks collapsed, so 70 items shared one long line while the other
+130 lines carried one item each. Counted by item, `Dot` received all 200
+requested indices in order, so the line count was a rendering artefact and not a
+shortfall.
+
+That artefact is now fixed rather than explained. The page-side read reports a
+message either as `text` or as `blocks` (the lines its own block boxes and
+`<br>`s still imply), and `Join-TrackingBlocks` joins them with one newline each,
+dropping blank blocks and trimming only the line edges, so nothing is invented.
+Re-read read-only on the same page afterwards: the identical reply came back as
+201 non-empty lines holding 200 distinct ordered items plus the page's own marker
+line, with no blank line introduced — the same content the delivered 131-line
+file carried, now with the line breaks the page actually renders. The rule is
+covered twice: `tests/page-text.test.js` (nine cases over a stand-in DOM: block
+items, inline spans, `<br>`, empty blocks, source whitespace between blocks,
+pre-wrapped text, nested blocks, hidden and script nodes, and the
+rendered-vs-blocks shape) and the PowerShell-side join in the tracked suite.
+
+One consequence is recorded rather than papered over: the `AGY` answer is
+rendered as a single paragraph — one `<p>`, normal white-space, no `<br>`, and
+source newlines the renderer collapses (measured: one block that wraps to about
+two dozen visual lines). Its honest read is therefore one line, so the marker
+cannot sit on "the last line" there, and the earlier `AGY` delivery must be read
+as having come from the adapter that rebuilt line breaks the page never showed.
+That is a limit of a marker defined on a line boundary, not something the read
+should hide by inventing breaks.
 
 What the pass found, and what changed because of it:
 
@@ -344,8 +367,8 @@ generation only where a pending state was actually observed across minutes:
 - `Hark`'s polls were pending for the reason given above — the marker never
   arrived at all — which is a refusal, not a slow answer.
 
-The offline suites were re-run after these changes: 94 tracked cases and 59 raw
-cases plus the data audit, all passing.
+The offline suites were re-run after these changes: 98 tracked cases, 59 raw
+cases, the data audit and the nine page-text cases under node, all passing.
 
 ## Provenance
 

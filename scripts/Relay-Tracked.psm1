@@ -314,6 +314,58 @@ function Get-TrackingConversationFingerprint {
     return ('conv-' + $hex)
 }
 
+function Join-TrackingBlocks {
+    <#
+      One message rebuilt from the lines its own DOM boundaries imply.
+
+      A virtualised page renders nothing at all for an off-screen turn: the
+      element is still there, `innerText` comes back empty, and only
+      `textContent` survives - but `textContent` glues neighbouring block
+      elements together with no separator whatsoever, so a list of numbered
+      items collapses into one enormous line. Measured on a real page: 70 items
+      ended up inside a single line of 638 characters.
+
+      The page can still see its own boundaries, so it reports the lines it can
+      see (block-level elements and `<br>`) as `blocks`, and this function does
+      the joining, which is the part that has to be predictable:
+
+        - one newline between reported lines, never two;
+        - a blank block is dropped, so no empty line is invented;
+        - each line keeps its own interior spacing and is trimmed only at its
+          edges, so nothing is inserted where the page had nothing.
+
+      The page side of that contract is `templates/page-text.js`; the rule it
+      implements is "a real block boundary or a `<br>` is a line, ordinary
+      whitespace in the source is not".
+    #>
+    param($Blocks)
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($block in @($Blocks)) {
+        if ($null -eq $block) { continue }
+        $text = if ($block -is [string]) { [string]$block } else { [string](Get-RelayField $block 'text') }
+        if ([string]::IsNullOrWhiteSpace($text)) { continue }
+        $lines.Add($text.Trim())
+    }
+    return ($lines -join "`n")
+}
+
+function ConvertTo-TrackingMessageText {
+    <#
+      The text of one turn or one answer, from whatever shape the page returned.
+
+      A plain string is taken as-is. An object may carry `text` (what the page
+      rendered), `blocks` (the lines it can still separate), or both. Rendered
+      text wins when it exists, because that is the browser's own answer; blocks
+      are the fallback for a message the page has scrolled out of view.
+    #>
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [string]) { return [string]$Value }
+    $direct = [string](Get-RelayField $Value 'text')
+    if (-not [string]::IsNullOrWhiteSpace($direct)) { return $direct }
+    return (Join-TrackingBlocks -Blocks (Get-RelayField $Value 'blocks'))
+}
+
 function ConvertTo-TrackingPageModel {
     <#
       Normalises what the page read expression returned. Everything is optional
@@ -339,14 +391,12 @@ function ConvertTo-TrackingPageModel {
     $turns = New-Object System.Collections.Generic.List[string]
     foreach ($item in @(Get-RelayField $doc 'turns')) {
         if ($null -eq $item) { continue }
-        if ($item -is [string]) { $turns.Add([string]$item) }
-        else { $turns.Add([string](Get-RelayField $item 'text')) }
+        $turns.Add((ConvertTo-TrackingMessageText -Value $item))
     }
     $answers = New-Object System.Collections.Generic.List[string]
     foreach ($item in @(Get-RelayField $doc 'answers')) {
         if ($null -eq $item) { continue }
-        if ($item -is [string]) { $answers.Add([string]$item) }
-        else { $answers.Add([string](Get-RelayField $item 'text')) }
+        $answers.Add((ConvertTo-TrackingMessageText -Value $item))
     }
 
     $complete = Get-RelayField $doc 'complete'
@@ -1769,7 +1819,7 @@ function Test-TrackingPrecheck {
 Export-ModuleMember -Function Set-TrackedPath, Get-TrackedPath, New-TrackingMarker, New-TrackedPrompt,
 Get-TrackingStorePath, Enter-TrackingStoreLock, Exit-TrackingStoreLock, Read-TrackingStore, Save-TrackingStore, Get-TrackingRequest, Find-TrackingOutstanding,
 Test-TrackingLive, Test-TrackingTerminal, Add-TrackingEvent, Set-TrackingState,
-Get-TrackingConversationFingerprint, ConvertTo-TrackingPageModel, Read-TrackingPageModel,
+Get-TrackingConversationFingerprint, Join-TrackingBlocks, ConvertTo-TrackingMessageText, ConvertTo-TrackingPageModel, Read-TrackingPageModel,
 Get-TrackingMarkerReport, Remove-TrackingMarker, Get-TrackingTextHash, New-TrackingRecord,
 Get-TrackingConfig, Resolve-TrackingTab, Test-TrackingCompletion, New-TrackingDeliveryPlan,
 Format-TrackedCommandArg, Get-TrackingEntryCommand, Get-TrackingPrecheckCommand,

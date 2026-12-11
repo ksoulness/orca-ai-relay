@@ -91,7 +91,10 @@ function New-PageModel {
     #>
     param(
         [string[]]$Turns = @(),
-        [string[]]$Answers = @(),
+        # An answer may be a plain string, or an object carrying `text`,
+        # `blocks`, or both - the shape a page uses when it has scrolled a
+        # message out of view and can only report its own line boundaries.
+        [object[]]$Answers = @(),
         $Complete = $null,
         $Streaming = $null,
         [string]$SendStatus = 'ok',
@@ -817,6 +820,77 @@ Test-Case 'tick: two bubbles carrying the marker stay ambiguous even with answer
     $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
     Assert-Contains $tick.note 'several_answers_carry_the_marker'
     Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'blocks: a message reported as lines is joined by exactly those boundaries' {
+    $blocks = @(1..70 | ForEach-Object { "第${_}项：条目${_}" })
+    $joined = Join-TrackingBlocks -Blocks $blocks
+    $lines = @($joined -split "`n")
+    Assert-Equal 70 $lines.Count 'one line per reported line'
+    Assert-Equal '第1项：条目1' $lines[0]
+    Assert-Equal '第70项：条目70' $lines[-1]
+    Assert-False ($joined -match "`n`n") 'no blank line is invented between lines'
+    # An empty block adds nothing, and interior spacing is kept as the page gave it.
+    $spaced = Join-TrackingBlocks -Blocks @('  first  line  ', '', '   ', 'second')
+    Assert-Equal "first  line`nsecond" $spaced
+}
+
+Test-Case 'model: rendered text wins, blocks are the fallback, and both keep their shape' {
+    $rendered = ConvertTo-TrackingMessageText -Value ([pscustomobject]@{ text = 'rendered answer'; blocks = @('ignored line') })
+    Assert-Equal 'rendered answer' $rendered
+    $fallback = ConvertTo-TrackingMessageText -Value ([pscustomobject]@{ blocks = @('第1项：甲', '第2项：乙') })
+    Assert-Equal "第1项：甲`n第2项：乙" $fallback
+    $plain = ConvertTo-TrackingMessageText -Value 'a plain string'
+    Assert-Equal 'a plain string' $plain
+    $model = ConvertTo-TrackingPageModel -What 'test read' -Value (New-PageModel -Turns @($script:TurnText) `
+            -Answers @([pscustomobject]@{ blocks = @('第1项：甲', '第2项：乙') }) -AnswerTurns @(0))
+    Assert-Equal 2 @(([string]@($model.answers)[0]) -split "`n").Count 'the page model carries the reported lines through'
+    Assert-Equal 1 @($model.answerTurns).Count 'answer turns stay aligned with the answers'
+}
+
+Test-Case 'tick: an answer the page can only report as lines still delivers line by line' {
+    # This is the shape a virtualised page returns for a message it has scrolled
+    # out of view: no rendered text at all, only the lines its blocks imply. It
+    # must deliver the same text a rendered read would, marker stripped, with no
+    # lines glued together and no blank line invented.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $blocks = @('CHECK-FIRST 第1项：开始')
+    $blocks += @(2..69 | ForEach-Object { "第${_}项：条目${_}" })
+    $blocks += @('CHECK-MIDDLE 第70项：中点', "CHECK-FINAL 第100项：结束`n$($script:FixedMarker)")
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @([pscustomobject]@{ blocks = $blocks }) -AnswerTurns @(0) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'delivered' $tick.state
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $delivered = [System.IO.File]::ReadAllText($record.replies.answerPath)
+    $lines = @($delivered -split "`n" | Where-Object { $_.Trim() -ne '' })
+    Assert-Equal 71 $lines.Count 'each reported line is its own line'
+    Assert-Equal 'CHECK-FIRST 第1项：开始' $lines[0]
+    Assert-Equal 'CHECK-FINAL 第100项：结束' $lines[-1] 'the marker line is gone and the last line is intact'
+    Assert-False ($delivered.Contains($script:FixedMarker)) 'the marker itself is stripped'
+}
+
+Test-Case 'page text helper: the published boundary rule passes its own tests' {
+    # The rule that a block box or a <br> is a line, and that ordinary whitespace
+    # is not, lives in templates/page-text.js; tests/page-text.test.js exercises
+    # it against a stand-in DOM through node.
+    $helper = Join-Path $repoRoot 'templates\page-text.js'
+    $helperTest = Join-Path $repoRoot 'tests\page-text.test.js'
+    Assert-True (Test-Path -LiteralPath $helper) 'the helper is shipped'
+    Assert-True (Test-Path -LiteralPath $helperTest) 'the helper has its own test'
+    $node = Get-Command node -ErrorAction SilentlyContinue
+    if ($null -eq $node) {
+        Write-Host 'SKIP  page text helper: node is not installed here, so the boundary rule was not run' -ForegroundColor Yellow
+        return
+    }
+    $output = & node $helperTest 2>&1
+    $code = $LASTEXITCODE
+    Assert-Equal 0 $code ("node tests/page-text.test.js failed: " + ($output -join ' '))
+    Assert-Contains ($output -join "`n") 'passed'
 }
 
 Test-Case 'tick: the documented deadline closes the request and stops collection' {
@@ -1656,4 +1730,3 @@ if ($script:Failed -gt 0) {
     exit 1
 }
 exit 0
-

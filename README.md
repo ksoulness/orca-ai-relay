@@ -79,6 +79,10 @@ changes unless a config says so:
 - **a store lock** — several requests can be in flight at once, and each tick is
   its own process, so the whole read-modify-write takes a machine-wide mutex
   instead of letting the last writer win.
+- **line breaks the page actually renders** — when a page can only report a
+  message it has scrolled away as unformatted text, it reports the lines its own
+  blocks and `<br>`s imply instead, and the trial joins those with one newline
+  each: no item is glued to its neighbour and no line break is invented.
 
 Two page shapes need one extra key each: `composer.selector` for a message box
 with no accessible role or name at all, and `send.selector` for a page that only
@@ -222,9 +226,11 @@ templates/SOUL.md           portable behaviour contract for the bot
 templates/relay.example.json            several destinations
 templates/relay.single-dot.example.json one destination, the original shape
 templates/relay.tracked.example.json    one destination, opt-in tracking
+templates/page-text.js      page-side helper: a block or <br> is a line, text whitespace is not
 .github/workflows/tests.yml the offline suite plus audit, on every push and PR
 tests/Run-Tests.ps1         offline suite, synthetic fixtures, no live sends
 tests/Run-Tracked-Tests.ps1 offline suite for the tracked trial, same fixtures
+tests/page-text.test.js     the boundary rule above, against a stand-in DOM
 tests/fixtures/             synthetic Orca JSON envelopes, configs and snapshots
 docs/HOWTO.md               setup, daily use, and adding or removing a destination
 docs/SAFETY.md              the invariants and every failure code
