@@ -2814,6 +2814,48 @@ Test-Case 'adapter: the shipped expression is self-contained, public and interce
     Assert-False ($source -match '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}') 'no address'
 }
 
+Test-Case 'adapter: each shipped read is registered, has its own file and its own conversation key' {
+    $names = @(Get-TrackingAdapterNames)
+    Assert-True ($names -contains 'gemini-dom') 'the Gemini read stays shipped'
+    Assert-True ($names -contains 'deepseek-dom') 'the DeepSeek read is shipped'
+    foreach ($name in $names) {
+        $adapter = Get-TrackingAdapter -Name $name
+        Assert-True (Test-Path -LiteralPath $adapter.expressionPath) ("{0} ships its expression" -f $name)
+        Assert-Contains $adapter.readExpression 'JSON.stringify' ("{0} returns the page model as JSON" -f $name)
+        Assert-True (-not [string]::IsNullOrWhiteSpace([string]$adapter.conversationRegex)) ("{0} carries its own conversation key" -f $name)
+    }
+    # A name this repository does not ship is refused rather than guessed.
+    [void](Assert-Fails { Get-TrackingAdapter -Name 'deepseek-guess' } 'RLY403')
+
+    # The two adapters must not share one page's URL shape: each keeps its own.
+    $gemini = Get-TrackingAdapter -Name 'gemini-dom'
+    $deepseek = Get-TrackingAdapter -Name 'deepseek-dom'
+    Assert-True ($gemini.conversationRegex -ne $deepseek.conversationRegex) 'each adapter names its own conversation key'
+    Assert-Contains $deepseek.conversationRegex '/a/chat/s/'
+}
+
+Test-Case 'adapter: a DeepSeek destination reads through its adapter and pairs replies by rendered turn' {
+    # The defect this pins: a destination that pairs by "the turn counter so far,
+    # or zero" joins a previous answer into a later reply once the page drops the
+    # old user node. Through the shipped adapter the stale answer is not reported
+    # at all, so it cannot be joined.
+    $dir = New-TempDir
+    $path = New-TrackedConfigPath -StorePath $dir -Mutate {
+        param($doc)
+        $doc.targets.Dot.composer = [pscustomobject]@{ roleRegex = '^textbox$'; nameRegex = '^Message Dot$'; index = $null }
+        $doc.targets.Dot.observe = [pscustomobject]@{
+            adapter           = 'deepseek-dom'
+            conversationRegex = '/a/chat/s/([0-9A-Za-z_-]{8,})'
+            conversationGroup = 1
+        }
+    }
+    $cfg = Get-TrackingConfig -Path $path
+    $dot = @($cfg.targets | Where-Object { $_.name -eq 'Dot' })[0]
+    Assert-Contains ([string]$dot.observe.readExpression) 'ds-message' 'the adapter supplied the read'
+    Assert-Equal 'deepseek-dom' ([string]$dot.observe.adapter)
+    Assert-Contains ([string]$dot.observe.conversationRegex) '/a/chat/s/'
+}
+
 Test-Case 'adapter: its own behaviour test passes against a stand-in DOM' {
     $adapter = Join-Path $repoRoot 'templates/gemini-dom.read.js'
     $adapterTest = Join-Path $repoRoot 'tests/gemini-dom.test.js'
@@ -2830,6 +2872,30 @@ Test-Case 'adapter: its own behaviour test passes against a stand-in DOM' {
     Assert-Contains ($output -join "`n") 'passed'
 }
 
+Test-Case 'adapter: the DeepSeek pairing rule passes its own behaviour test' {
+    # The measured defect: a page that drops an old user node made a read hand that
+    # turn's answer to turn 0, and one handback joined a previous reply into a later
+    # answer. The shipped read drops an unpaired answer instead of guessing.
+    $adapter = Join-Path $repoRoot 'templates/deepseek-dom.read.js'
+    $adapterTest = Join-Path $repoRoot 'tests/deepseek-dom.test.js'
+    Assert-True (Test-Path -LiteralPath $adapter) 'the adapter is shipped'
+    Assert-True (Test-Path -LiteralPath $adapterTest) 'the adapter has its own test'
+    $source = [System.IO.File]::ReadAllText($adapter)
+    foreach ($token in @('document.cookie', 'localStorage', 'sessionStorage', 'WebSocket', 'XMLHttpRequest', 'fetch(', 'navigator.clipboard')) {
+        Assert-False ($source.Contains($token)) ("the adapter must not reference $token")
+    }
+    Assert-False ($source -match '[A-Za-z]:\\Users\\') 'no local path'
+    $node = Get-Command node -ErrorAction SilentlyContinue
+    if ($null -eq $node) {
+        Write-Host 'SKIP  adapter: node is not installed here, so the DeepSeek pairing was not exercised' -ForegroundColor Yellow
+        return
+    }
+    $output = & node $adapterTest 2>&1
+    $code = $LASTEXITCODE
+    Assert-Equal 0 $code ("node tests/deepseek-dom.test.js failed: " + ($output -join ' '))
+    Assert-Contains ($output -join "`n") 'passed'
+}
+
 Write-Host ''
 Write-Host ("passed {0}, failed {1}" -f $script:Passed, $script:Failed)
 if ($script:Failed -gt 0) {
@@ -2838,5 +2904,7 @@ if ($script:Failed -gt 0) {
     exit 1
 }
 exit 0
+
+
 
 

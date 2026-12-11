@@ -31,6 +31,10 @@ jobs:
         shell: pwsh
         run: node ./tests/page-text.test.js
 
+      - name: Run the DeepSeek reply-isolation test
+        shell: pwsh
+        run: node ./tests/deepseek-dom.test.js
+
       - name: Run the opt-in tracked trial suite
         shell: pwsh
         run: ./tests/Run-Tracked-Tests.ps1

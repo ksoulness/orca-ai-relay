@@ -927,6 +927,36 @@ Nothing else changes: the module still joins reported blocks one newline each, s
 no line break and no marker is invented, and a plain paragraph answer is reported
 exactly as before.
 
+### A reply is paired by the turn the page still renders
+
+One page virtualises hard enough to drop the **user** message while keeping its
+answer, so the rendered list was
+
+```
+[ assistant answer ] [ user question ] [ assistant answer ]
+```
+
+where the first answer belonged to a request of an earlier round. A read that
+walks the list and assigns "the turn counter so far, or zero if there is none
+yet" gave that answer turn `0` — this request's own turn — and a single handback
+joined a previous reply into a later one. Measured on that live page, read-only:
+
+| read | turns | answers | answerTurns | answer the module would join | distinct items |
+| --- | --- | --- | --- | --- | --- |
+| counted walk, guessing `0` | 1 | 2 | `0,0` | 2 bubbles, 1998 chars, 172 lines, 2 marker lines | 100 (`1..100`) for a 70-item request |
+| `observe.adapter: "deepseek-dom"` | 1 | 1 | `0` | 1 bubble, 918 chars, 71 lines, 1 marker line | 70 (`1..70`) |
+
+`templates/deepseek-dom.read.js` therefore reports an assistant message only when
+the user turn that owns it is verifiably rendered before it, and drops it
+otherwise, in two shapes: an answer before **any** user message (its user node is
+gone), and a second assistant message with no user message between (this page
+renders one answer per turn, so the later one lost its node). A dropped answer can
+never be joined, and a dropped bubble that carried the completion marker makes the
+request fail to complete rather than complete with someone else's words. Both
+drops are counted in the adapter's `diagnostics`, which the preflight prints, so
+the shortening is visible instead of silent. This page exposes no completion
+signal, so completion stays on `settleTicks` quiescence exactly as before.
+
 ### `-Mode preflight`: read-only, and before any request exists
 
 ```powershell

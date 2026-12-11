@@ -104,9 +104,9 @@ changes unless a config says so:
   how many bubbles it was joined from, and the message it answered.
 - **an opt-in page adapter, and a read-only preflight** — a destination may name
   a shipped page read instead of pasting one (`observe.adapter`, currently
-  `gemini-dom`), and `-Mode preflight` binds the tab, runs that read once and
-  reports counts, selector tiers and warnings without typing, sending or touching
-  the store.
+  `gemini-dom` and `deepseek-dom`), and `-Mode preflight` binds the tab, runs that
+  read once and reports counts, selector tiers and warnings without typing,
+  sending or touching the store.
 - **a limit card, read only where it can be trusted** — when a page answers a
   refused turn with an explicit limit card of its own, a destination can opt into
   a shipped classifier (`observe.quota`). It reads the newest answer only, this
@@ -262,12 +262,14 @@ templates/relay.single-dot.example.json one destination, the original shape
 templates/relay.tracked.example.json    one destination, opt-in tracking
 templates/page-text.js      page-side helper: a block or <br> is a line, text whitespace is not
 templates/gemini-dom.read.js opt-in page read for a Gemini-style chat (tiered selectors)
+templates/deepseek-dom.read.js opt-in page read for a DeepSeek-style chat (pairs replies by rendered turn)
 templates/agy-quota.read.js  opt-in limit-card read, scoped to the newest answer
 .github/workflows/tests.yml the offline suite plus audit, on every push and PR
 tests/Run-Tests.ps1         offline suite, synthetic fixtures, no live sends
 tests/Run-Tracked-Tests.ps1 offline suite for the tracked trial, same fixtures
 tests/page-text.test.js     the boundary rule above, against a stand-in DOM
 tests/gemini-dom.test.js    the adapter above, against a stand-in DOM
+tests/deepseek-dom.test.js the reply-isolation rule above, against a stand-in DOM
 tests/agy-quota.test.js     the limit-card rule above, against a stand-in DOM
 tests/fixtures/             synthetic Orca JSON envelopes, configs and snapshots
 docs/HOWTO.md               setup, daily use, and adding or removing a destination
@@ -339,3 +341,5 @@ Orca 定时自动化（默认每分钟一次，带 precheck 兜底），确认�
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+

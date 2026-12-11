@@ -1020,7 +1020,7 @@ function New-TrackingRecord {
 
 function Get-TrackingAdapterNames {
     <# The adapters this repository ships. A name that is not here is refused. #>
-    return @('gemini-dom')
+    return @('gemini-dom', 'deepseek-dom')
 }
 
 function Get-TrackingAdapter {
@@ -1045,13 +1045,19 @@ function Get-TrackingAdapter {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw (New-RelayFailure 'RLY403' ("the shipped adapter '{0}' has no read expression at its documented place; reinstall this repository instead of hand-writing one" -f $Name))
     }
+    # A conversation key the page's own URL already carries, so a reopened tab
+    # re-binds by comparison. Only a hash of it is ever stored. Each adapter names
+    # its own shape; an adapter without one simply leaves the destination's own
+    # `observe.conversationRegex` in charge.
+    $conversationRegexes = @{
+        'gemini-dom'   = '/app/([0-9A-Za-z_-]{8,})'
+        'deepseek-dom' = '/a/chat/s/([0-9A-Za-z_-]{8,})'
+    }
     return [pscustomobject]@{
         name              = $Name
         readExpression    = [System.IO.File]::ReadAllText($path)
         expressionPath    = $path
-        # A conversation key the page's own URL already carries, so a reopened tab
-        # re-binds by comparison. Only a hash of it is ever stored.
-        conversationRegex = '/app/([0-9A-Za-z_-]{8,})'
+        conversationRegex = $conversationRegexes[$Name]
         conversationGroup = 1
     }
 }
