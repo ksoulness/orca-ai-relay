@@ -91,6 +91,15 @@ why the mode must be switched on deliberately, and why the marker remains the
 default everywhere else. Two destinations also cannot both watch one conversation:
 the outstanding-request rule is per conversation, so one live request at a time.
 
+What that page has done so far, in counts rather than text: one ordinary **raw**
+relay there (no marker appended, none asked for) was handed back to its
+originating chat with one opening bubble, the card's short title, an ordered
+checklist of 6 items, a short heading, an ordered summary of 2 items and the
+closing text last — intact and in order. That is raw handback, not scheduled
+tracking: it shows the card exists and survives the trip, not that the
+one-minute tick completes, hands back and removes its own automation on it. That
+last part is still a coordinated live run away.
+
 ## One reply, several bubbles
 
 Some chat pages render one answer as **several distinct assistant messages** —
@@ -349,6 +358,29 @@ be "the last line" there and the trial will not complete on it. Inventing the
 line breaks the page never rendered would hide that; the trial records it as an
 unobserved completion instead.
 
+### The ending format decides, not the page
+
+One measured page made this concrete, and it changes what a trial on such a page
+should ask for. That page renders structure perfectly well when the answer has
+any — an existing answer on it came back as three paragraphs and a two-item list
+(eight rendered lines) — but a long plain-text answer came back as a single
+paragraph of one rendered line, because a line break without a blank line is a
+soft break and the renderer collapses it. So the same page is readable or not
+depending entirely on whether the final token is given a block of its own.
+
+Two consequences are recorded rather than smoothed over:
+
+- a marker welded into the text of the only paragraph is **not** completion, and
+  the suite now pins that pair down (welded in: refused; one rendered block later:
+  delivered);
+- a "terminal suffix" mode — a unique token at the very end of the text, without
+  needing its own line — was **not** added. It would only be trustworthy with a
+  native idle/completion signal to corroborate it, and the page that motivated it
+  exposes none (measured: no `aria-busy`, no `data-state`/`data-status`/
+  `data-running`/`data-streaming`/`data-loading` anywhere in its conversation).
+  Without that signal, a suffix could only be trusted once the text stopped
+  changing, which is the very guess the marker rule exists to avoid.
+
 `conversationRegex` picks the conversation key out of the tab URL (whole match
 if it has no capture group, group 1 otherwise, or the group `conversationGroup`
 names). Only a hash of destination plus key is stored — never the URL.
@@ -584,7 +616,7 @@ recorded as an event in the store, not passed off as a scheduled write.
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-107 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
+109 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
 block-to-line reconstruction, the native-summary completion path, the
 bare-selector composer and the store lock),
 plus the raw suite, the data audit and the page-side boundary rule in

@@ -914,6 +914,44 @@ Test-Case 'tick: an answer the page can only report as lines still delivers line
     Assert-False ($delivered.Contains($script:FixedMarker)) 'the marker itself is stripped'
 }
 
+Test-Case 'ending format: a marker welded into the answer text never counts' {
+    # A page that collapses everything into one rendered paragraph gives the
+    # marker nowhere of its own to stand, and that must stay a refusal rather
+    # than be read as "the answer ended". This is the shape a plain-text answer
+    # takes when the renderer keeps no line break before the marker.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $welded = "CHECK-FIRST 第1项：甲 第2项：乙 $($script:FixedMarker)"
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @($welded) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'sent' $tick.state
+    Assert-Contains $tick.note 'marker_is_not_standalone'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'ending format: the marker as its own final block does count' {
+    # The same marker, one rendered block later, is completion: that is the only
+    # difference the ending format has to make, and it is visible to a reader.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) `
+            -Answers @([pscustomobject]@{ blocks = @('CHECK-FIRST 第1项：甲', '第2项：乙', $script:FixedMarker) }) `
+            -AnswerTurns @(0) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'delivered' $tick.state
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $delivered = [System.IO.File]::ReadAllText($record.replies.answerPath)
+    Assert-Equal "CHECK-FIRST 第1项：甲`n第2项：乙" $delivered 'the marker block is gone and the rest keeps its lines'
+}
+
 Test-Case 'page text helper: the published boundary rule passes its own tests' {
     # The rule that a block box or a <br> is a line, and that ordinary whitespace
     # is not, lives in templates/page-text.js; tests/page-text.test.js exercises

@@ -282,6 +282,27 @@ as having come from the adapter that rebuilt line breaks the page never showed.
 That is a limit of a marker defined on a line boundary, not something the read
 should hide by inventing breaks.
 
+`AGY` was then examined on its own, read-only, and the limit is narrower and more
+useful than that first note suggested. The page **does** render structure when the
+answer has any: one existing answer on that page came back as three paragraphs and
+a two-item list, i.e. eight rendered lines, while the long plain-text answer came
+back as one paragraph of one rendered line. So what decides this is the *ending
+format of the answer*, not the page: a token that the renderer keeps as its own
+block is a line, and a token welded into the text of the only paragraph is not.
+Two regression cases now pin exactly that pair down (a marker written inside the
+answer text never counts; the same marker one rendered block later does).
+
+The current strict reader therefore does **not** validate the earlier `AGY`
+delivery — that text was produced by the adapter that reconstructed line breaks
+the page never rendered, and it is not evidence for the current behaviour. Nor was
+a terminal-suffix completion mode added for `AGY`: that mode would need a native
+idle/completion signal to corroborate it, and this page exposes none (measured
+read-only on the conversation: zero `aria-busy` elements, zero
+`data-state`/`data-status`/`data-running`/`data-streaming`/`data-loading`
+attributes). Without such a signal a suffix could only be trusted once the text
+stops changing, which is precisely the assumption the marker rule exists to avoid,
+so it was not built rather than built weakly.
+
 What the pass found, and what changed because of it:
 
 - **One reply, several bubbles.** `Dot` and `Muse网页` each answered in three
@@ -323,6 +344,22 @@ What the pass found, and what changed because of it:
   behaviour and slow generation are therefore **not observed** for `Hark`.
   It stays a **non-pass**: the same test was not retried a third time and the
   marker was never forced into the page.
+
+### `Hark`: the raw handback of a summary card (structural counts only)
+
+Separately from the tracked trial, one ordinary raw relay to that same page — no
+marker appended, no marker asked for — was handed back to its originating chat and
+arrived structurally intact. Counted, not quoted: one opening assistant bubble,
+then the page's own summary card carrying a short title, an ordered checklist of
+**6 items**, a short heading between the sections, an ordered summary of **2
+items**, and the closing text last. Nothing was truncated, re-ordered or joined,
+and no marker appears anywhere in it because none was requested.
+
+That is **raw handback evidence only**. It shows the output survives the trip
+intact and that this page really does render the card the native-summary mode
+waits for; it does not show that the *scheduled* native-summary path completes,
+hands back and cleans up, which is still unproven and needs its own coordinated
+live run with a single temporary monitor.
 
 One independent run by a second operator is included above as its own row. It
 used the **same bound ordinary `gpt` conversation** as this pass, in the same
@@ -367,7 +404,7 @@ generation only where a pending state was actually observed across minutes:
 - `Hark`'s polls were pending for the reason given above — the marker never
   arrived at all — which is a refusal, not a slow answer.
 
-The offline suites were re-run after these changes: 107 tracked cases, 59 raw
+The offline suites were re-run after these changes: 109 tracked cases, 59 raw
 cases, the data audit and the nine page-text cases under node, all passing.
 
 The native-summary mode added for one page is covered the same way, with the page
