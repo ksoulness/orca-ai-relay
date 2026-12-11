@@ -106,6 +106,17 @@ Every case uses an injected fake invoker with synthetic page reads from
 `tests/fixtures/`, and a throwaway store directory. No page was typed into, no
 mail was sent, no automation was created or removed.
 
+One read-only smoke run of the real entry point was also made against the
+installed CLI, with the shipped template and a throwaway store:
+
+- `-Mode status` on an empty store printed `no tracked requests` and exited 0;
+- `-Mode start` without `-Execute` reached tab selection through the real
+  `orca tab list --json`, found no tab for the template's placeholder prefix,
+  refused with `RLY012` and exited 2, typing nothing and writing no request.
+
+That confirms the tracked module parses the real tab envelope and that a
+refused start leaves no state behind, without sending anything.
+
 All runtime interaction in these tests goes through an injected fake invoker
 that replays synthetic envelopes from `tests/fixtures/`, so the Orca runtime is
 never touched. The add and remove cases edit a temporary config file the way an
