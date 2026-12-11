@@ -120,6 +120,7 @@ Codes used only by the opt-in tracked trial (`Relay-Tracked.ps1`):
 | `RLY424` | 2 | the open tab now shows another conversation; refused unless rebound explicitly |
 | `RLY425` | 2 | the local store is unreadable or was written by a newer version; never reset |
 | `RLY426` | 2 | a rebind was refused: the open conversation does not carry this request's marker turn exactly once |
+| `RLY427` | 2 | the store stayed locked by another run for longer than the wait: this run is skipped instead of writing over that run's update, and the next tick retries |
 | `RLY428` | 2 | the marker appears in several user turns, so nothing can be attributed |
 | `RLY429` | 2 | the page reported `quota_exceeded`, `disabled` or `ambiguous`; no resend, no fallback |
 | `RLY431` | 2 | the sent turn could not be found after submit: uncertain dispatch, no resend |

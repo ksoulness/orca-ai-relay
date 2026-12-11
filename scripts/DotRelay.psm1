@@ -156,19 +156,25 @@ function New-RelayTargetDefinition {
     }
 
     $composer = Get-RelayField $Node 'composer'
-    Assert-RelayAllowedKeys -Object $composer -Allowed @('roleRegex', 'nameRegex', 'index') -Where "$Where.composer"
+    Assert-RelayAllowedKeys -Object $composer -Allowed @('roleRegex', 'nameRegex', 'index', 'selector') -Where "$Where.composer"
     $roleRegex = [string](Get-RelayField $composer 'roleRegex')
     if ([string]::IsNullOrWhiteSpace($roleRegex)) { $roleRegex = '^textbox$' }
     $nameRegex = [string](Get-RelayField $composer 'nameRegex')
+    # Some signed-in pages expose their message box as a bare contenteditable
+    # div with no accessible role and no name at all, so no snapshot ref can
+    # ever match it. `composer.selector` is the explicit, config-driven answer:
+    # it wins over role/name and is passed to the browser as a whole selector.
+    $composerSelector = [string](Get-RelayField $composer 'selector')
     $indexRaw = Get-RelayField $composer 'index'
     $index = $null
     if ($null -ne $indexRaw) { $index = [int]$indexRaw }
 
     $send = Get-RelayField $Node 'send'
-    Assert-RelayAllowedKeys -Object $send -Allowed @('key', 'ref') -Where "$Where.send"
+    Assert-RelayAllowedKeys -Object $send -Allowed @('key', 'ref', 'selector') -Where "$Where.send"
     $sendKey = [string](Get-RelayField $send 'key')
     if ([string]::IsNullOrWhiteSpace($sendKey)) { $sendKey = 'Enter' }
     $sendRef = [string](Get-RelayField $send 'ref')
+    $sendSelector = [string](Get-RelayField $send 'selector')
 
     $settleMs = [int](Get-RelayField $reply 'settleMs'); if ($settleMs -le 0) { $settleMs = 3000 }
     $pollMs = [int](Get-RelayField $reply 'pollMs'); if ($pollMs -le 0) { $pollMs = 2000 }
@@ -182,9 +188,11 @@ function New-RelayTargetDefinition {
         worktreeId      = [string](Get-RelayField $Node 'worktreeId')
         composerRole    = $roleRegex
         composerName    = $nameRegex
+        composerSelector = $composerSelector
         composerIndex   = $index
         sendKey         = $sendKey
         sendRef         = $sendRef
+        sendSelector    = $sendSelector
         replyExpression = $expression
         settleMs        = $settleMs
         pollMs          = $pollMs
@@ -272,8 +280,8 @@ function Get-RelayConfig {
     # exist, because then no single value would be true.
     $only = $null
     if (@($targets).Count -eq 1) { $only = @($targets)[0] }
-    foreach ($field in @('urlPrefix', 'pageId', 'worktreeId', 'composerRole', 'composerName', 'composerIndex',
-            'sendKey', 'sendRef', 'replyExpression', 'settleMs', 'pollMs', 'timeoutMs')) {
+    foreach ($field in @('urlPrefix', 'pageId', 'worktreeId', 'composerRole', 'composerName', 'composerSelector', 'composerIndex',
+            'sendKey', 'sendRef', 'sendSelector', 'replyExpression', 'settleMs', 'pollMs', 'timeoutMs')) {
         $value = if ($null -ne $only) { Get-RelayField $only $field } else { if ($field -in @('settleMs', 'pollMs', 'timeoutMs', 'composerIndex')) { $null } else { '' } }
         $config | Add-Member -NotePropertyName $field -NotePropertyValue $value
     }
@@ -515,23 +523,37 @@ function Invoke-DotRelay {
         throw (New-RelayFailure 'RLY014' "tab $pageId moved to a URL outside $urlPrefix; refusing to type into it")
     }
 
-    # 3. Resolve the composer from a fresh interactive snapshot.
-    $snapRaw = Invoke-RelayOrca -Orca $Orca -Argv @('snapshot', '--page', $pageId, '--interactive', '--compact', '--json')
-    $snapshot = ConvertFrom-RelayEnvelope -Json $snapRaw -What 'orca snapshot'
-    $refs = Get-RelayField $snapshot 'refs'
-    if ($null -eq $refs) { throw (New-RelayFailure 'RLY023' 'the snapshot contained no element refs') }
-    $composer = Select-ComposerRef -Refs $refs `
-        -RoleRegex ([string](Get-RelayField $dest 'composerRole')) `
-        -NameRegex ([string](Get-RelayField $dest 'composerName')) `
-        -Index (Get-RelayField $dest 'composerIndex')
-    $composerRef = "@$($composer.ref)"
+    # 3. Resolve the composer: an explicit selector when the page exposes no
+    #    accessible name for its message box, otherwise a fresh snapshot plus
+    #    the configured role and name.
+    $composerSelector = [string](Get-RelayField $dest 'composerSelector')
+    if (-not [string]::IsNullOrWhiteSpace($composerSelector)) {
+        $composerRef = $composerSelector
+        $composerName = $composerSelector
+    }
+    else {
+        $snapRaw = Invoke-RelayOrca -Orca $Orca -Argv @('snapshot', '--page', $pageId, '--interactive', '--compact', '--json')
+        $snapshot = ConvertFrom-RelayEnvelope -Json $snapRaw -What 'orca snapshot'
+        $refs = Get-RelayField $snapshot 'refs'
+        if ($null -eq $refs) { throw (New-RelayFailure 'RLY023' 'the snapshot contained no element refs') }
+        $composer = Select-ComposerRef -Refs $refs `
+            -RoleRegex ([string](Get-RelayField $dest 'composerRole')) `
+            -NameRegex ([string](Get-RelayField $dest 'composerName')) `
+            -Index (Get-RelayField $dest 'composerIndex')
+        $composerRef = "@$($composer.ref)"
+        $composerName = $composer.name
+    }
 
     # 4. Baseline: the last answer that already exists, so only a NEW one counts.
     $baseline = Get-RelayReplyText -Orca $Orca -PageId $pageId -Expression $expression
 
     $sendKey = [string](Get-RelayField $dest 'sendKey')
     $sendRef = [string](Get-RelayField $dest 'sendRef')
-    $submitArgv = if ([string]::IsNullOrWhiteSpace($sendRef)) {
+    $sendSelector = [string](Get-RelayField $dest 'sendSelector')
+    $submitArgv = if (-not [string]::IsNullOrWhiteSpace($sendSelector)) {
+        @('click', '--page', $pageId, '--element', $sendSelector)
+    }
+    elseif ([string]::IsNullOrWhiteSpace($sendRef)) {
         @('keypress', '--page', $pageId, '--key', $sendKey)
     }
     else {
@@ -548,7 +570,7 @@ function Invoke-DotRelay {
         url          = $shownUrl
         worktreeId   = [string](Get-RelayField $shown 'worktreeId')
         composerRef  = $composerRef
-        composerName = $composer.name
+        composerName = $composerName
         baseline     = $baseline
         replyTarget  = $target.kind
     }

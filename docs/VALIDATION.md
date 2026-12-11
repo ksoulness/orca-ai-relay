@@ -188,6 +188,81 @@ config key looks like, and the docs state plainly that `gpt` is a separate
 destination from `Dot`, and that `Muse网页` is the Muse web chat page rather than
 the Muse handoff route.
 
+## Eight signed-in pages, live
+
+A later pass ran the tracked trial against every destination the workspace keeps
+open, one destination at a time, on the same machine: `Dot`, `gpt`, `Muse网页`,
+`Hark`, `AGY`, `Claude`, `豆包`, `DeepSeek`. Each destination had its own adapter,
+its own local request record, one temporary one-minute automation, and one
+originating message addressed to the relay bot. Prompts were benign and
+identical in shape: a numbered list of 100 (or, for two heavier retries, 200)
+short lines, with `CHECK-FIRST`, `CHECK-MIDDLE` and `CHECK-FINAL` markers at the
+first, middle and last line. No conversation text, URL, page id, message id or
+automation id is reproduced here.
+
+| destination | state | completion reason | bubbles | answer | receipt | automation removed |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Dot` | delivered | `marker_and_quiescence` | 3 (joined) | 131 lines / 2066 chars | yes | yes |
+| `gpt` | delivered | `page_signal_and_marker` | 1 | 100 lines / 1028 chars | yes | yes |
+| `gpt` (heavier retry) | delivered | `page_signal_and_marker` | 1 | 200 lines / 2529 chars | yes | yes |
+| `Muse网页` | delivered | `page_signal_and_marker` | 1 | 100 lines / 1031 chars | yes | yes |
+| `AGY` | delivered | `marker_and_quiescence` | 1 | 100 lines / 1228 chars | yes | yes |
+| `Claude` | delivered | `page_signal_and_marker` | 1 | 100 lines / 1177 chars | yes | yes |
+| `豆包` | delivered | `marker_and_quiescence` | 1 | 100 lines / 1422 chars | yes | yes |
+| `DeepSeek` | delivered | `marker_and_quiescence` | 1 | 100 lines / 1034 chars | yes | yes |
+| `Hark` | abandoned after two attempts | none — the page refuses to emit the marker | 1 | short refusal | no | yes |
+
+Every answer was checked for ordered completeness rather than read for content:
+line count, the three `CHECK-*` lines in the right places, total length and a
+short hash of the delivered file. All nine delivered answers had the first,
+middle and final checks in place and the marker line stripped.
+
+What the pass found, and what changed because of it:
+
+- **One reply, several bubbles.** `Dot` answered in three distinct assistant
+  bubbles with the marker only on the last. The tracked path joined them in page
+  order via the new optional `observe.answerTurns`, recorded the count and the
+  per-bubble hashes, and handed the whole reply back once. The ambiguity rules
+  were unchanged and are still tested.
+- **A composer with no accessible name.** `豆包` has no textbox in the
+  interactive snapshot, and `AGY`'s composer is an unnamed `contenteditable`.
+  Both were reached with the new `composer.selector`, and `AGY`'s send button
+  with the new `send.selector`; the snapshot step is skipped for such a
+  destination. `AGY` also renders with `white-space: normal`, so its adapter
+  needs the newline-preserving read.
+- **Virtualised text.** `Dot` returns an empty `innerText` for an off-screen
+  turn. The adapter now falls back to `textContent`; before that, one live
+  request was closed as `manual_intervention` while its marker turn was still
+  there. Recorded as a real false negative of the first adapter.
+- **Concurrent writes.** With several requests in flight, the single-file store
+  was read-modified-written by independent processes and the last writer won;
+  two finished records (`Muse网页`, `Claude`) lost their `delivered` state and
+  their automation id *after* their handbacks had already produced receipts.
+  Nothing double-sent. The store now has a machine-wide mutex around the whole
+  read-modify-write (`RLY427` when the wait expires), and the two records were
+  reconciled from the originating chat with an explicit
+  `reconciled_from_originating_chat` event rather than being rewritten silently.
+- **Origin routing.** The first attempt of the pass used an originating message
+  addressed to the *worker session*; the scheduled tick runs as the bot, Orca
+  refused the reply (`bot_reply_not_yours`), and the request ended `delivered`
+  with `uncertain: true` and no receipt — the safe outcome, and a real
+  demonstration of it. All eight destinations were then run with an origin
+  addressed to the relay bot, which is what makes every receipt above
+  confirmable.
+- **Site policy.** `Hark` accepted the send and confirmed the marker turn, but
+  its own assistant refused twice, explicitly, to output the completion line.
+  One bounded, lighter retry was made, as the procedure allows; when that was
+  also refused the request was closed rather than left to time out. Multi-bubble
+  behaviour and slow generation are therefore **not observed** for `Hark`.
+
+Not observed anywhere, and recorded as such: a generation that is still active
+across two consecutive one-minute polls. Every answering page finished inside a
+minute, including the two 200-line retries, so the scheduled polls show the
+intended wait-then-complete sequence but not a long-running stream.
+
+The offline suites were re-run after these changes: 94 tracked cases and 59 raw
+cases plus the data audit, all passing.
+
 ## Provenance
 
 The behaviour rules in this repository were written for this project. A local

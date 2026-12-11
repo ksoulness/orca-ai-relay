@@ -140,6 +140,43 @@ function Get-TrackingStorePath {
     return (Join-Path (Join-Path (Join-Path $homeDir '.local') 'state') 'orca-ai-relay-tracked')
 }
 
+function Enter-TrackingStoreLock {
+    <#
+      One machine-wide lock per store, held for the whole read-modify-write.
+
+      Several requests can be in flight at once, and each scheduled tick is its
+      own process: every one of them reads the same state.json, changes its own
+      record and writes the whole file back. Without a lock the last writer wins
+      and silently drops the others' updates — a real eight-site run lost a
+      finished request's state that way, after the automation had already
+      removed itself. The lock is named from the store path, so two different
+      stores never wait on each other, and it is a mutex, not a file, so a
+      crashed process never leaves a stale lock behind.
+    #>
+    param([Parameter(Mandatory)][string]$StorePath, [int]$TimeoutMs = 120000)
+    $material = [System.Text.Encoding]::UTF8.GetBytes($StorePath.ToLowerInvariant())
+    $hash = [System.Security.Cryptography.SHA256]::HashData($material)
+    $suffix = -join ($hash[0..7] | ForEach-Object { $_.ToString('x2') })
+    $mutex = New-Object System.Threading.Mutex($false, ('Global\orca-ai-relay-' + $suffix))
+    $acquired = $false
+    try { $acquired = $mutex.WaitOne($TimeoutMs) }
+    catch [System.Threading.AbandonedMutexException] { $acquired = $true }
+    if (-not $acquired) {
+        $mutex.Dispose()
+        throw (New-RelayFailure 'RLY427' "the tracking store $StorePath stayed locked for more than $TimeoutMs ms; this run is skipped rather than writing over another run's update, and the next tick retries")
+    }
+    return [pscustomobject]@{ mutex = $mutex; acquired = $true }
+}
+
+function Exit-TrackingStoreLock {
+    param($Lock)
+    if ($null -eq $Lock) { return }
+    if ($Lock.acquired) {
+        try { [void]$Lock.mutex.ReleaseMutex() } catch { }
+    }
+    try { $Lock.mutex.Dispose() } catch { }
+}
+
 function Read-TrackingStore {
     <#
       Reads the local store. A missing store is empty; a store that exists but
@@ -318,9 +355,25 @@ function ConvertTo-TrackingPageModel {
     $sendStatus = [string](Get-RelayField $send 'status')
     if ([string]::IsNullOrWhiteSpace($sendStatus)) { $sendStatus = 'ok' }
 
+    # Which user turn each answer belongs to. Optional, because a page may
+    # render one answer per turn (then it adds nothing) or several assistant
+    # bubbles for one turn (then it is the only way to join those bubbles back
+    # into the single reply the chat actually gave). Missing or short arrays are
+    # treated as "unknown", never guessed at.
+    $answerTurns = New-Object System.Collections.Generic.List[object]
+    foreach ($item in @(Get-RelayField $doc 'answerTurns')) {
+        if ($null -eq $item) { $answerTurns.Add($null) }
+        else {
+            $number = 0
+            if ([int]::TryParse([string]$item, [ref]$number)) { $answerTurns.Add($number) } else { $answerTurns.Add($null) }
+        }
+    }
+    if ($answerTurns.Count -ne $answers.Count) { $answerTurns.Clear() }
+
     return [pscustomobject]@{
         turns        = @($turns.ToArray())
         answers      = @($answers.ToArray())
+        answerTurns  = @($answerTurns.ToArray())
         complete     = if ($null -eq $complete) { $null } else { [bool]$complete }
         streaming    = if ($null -eq $streaming) { $null } else { [bool]$streaming }
         sendStatus   = $sendStatus
@@ -436,6 +489,7 @@ function New-TrackingRecord {
             answerPath  = ''
             answerHash  = ''
             answerChars = 0
+            segmentCount = 0
             segments    = @()
         }
         delivery                = [pscustomobject]@{
@@ -677,29 +731,61 @@ function Test-TrackingCompletion {
         [Parameter(Mandatory)]$Record,
         [Parameter(Mandatory)]$Model,
         [Parameter(Mandatory)][string]$Marker,
-        [int]$SettleTicks = 1
+        [int]$SettleTicks = 1,
+        [int]$AnchorTurnIndex = -1
     )
     $candidates = @(@($Model.answers) | Where-Object { $_ -and ([string]$_).Contains($Marker) })
     if ($candidates.Count -eq 0) {
-        return [pscustomobject]@{ complete = $false; reason = 'no_marker_answer'; text = ''; hash = ''; markerCount = 0; seeded = $false }
+        return [pscustomobject]@{ complete = $false; reason = 'no_marker_answer'; text = ''; hash = ''; markerCount = 0; seeded = $false; segmentCount = 0; segmentHashes = @() }
     }
     $distinct = @($candidates | ForEach-Object { Get-TrackingTextHash ([string]$_) } | Sort-Object -Unique)
     $candidate = [string]$candidates[$candidates.Count - 1]
     $report = Get-TrackingMarkerReport -Text $candidate -Marker $Marker
     $hash = Get-TrackingTextHash $candidate
 
+    # One reply, several bubbles. A page that renders an answer as several
+    # distinct assistant messages (not paragraphs inside one bubble) puts the
+    # completion marker on the last of them, and the reply a reader sees is all
+    # of them in order. Only an explicit answerTurns list can join them safely:
+    # without it every bubble stays its own candidate and the last one wins,
+    # exactly as before.
+    $segmentIndexes = @()
+    $answerTurns = @(Get-RelayField $Model 'answerTurns')
+    if ($AnchorTurnIndex -ge 0 -and $answerTurns.Count -eq @($Model.answers).Count) {
+        for ($i = 0; $i -lt $answerTurns.Count; $i++) {
+            $turn = $answerTurns[$i]
+            if ($null -eq $turn) { continue }
+            if ([int]$turn -ge $AnchorTurnIndex) { $segmentIndexes += $i }
+        }
+        if ($segmentIndexes.Count -eq 0) { $segmentIndexes = @() }
+    }
+    $segments = @()
+    if ($segmentIndexes.Count -gt 0) {
+        foreach ($i in $segmentIndexes) {
+            $text = [string]@($Model.answers)[$i]
+            if ([string]::IsNullOrWhiteSpace($text)) { continue }
+            $segments += (Remove-TrackingMarker -Text $text -Marker $Marker)
+        }
+    }
+    if ($segments.Count -eq 0) { $segments = @($candidate) }
+
     $previousHash = [string](Get-TrackedPath $Record 'collect.candidateHash')
     $seen = [int](Get-TrackedPath $Record 'collect.seenTicks')
     if ($hash -eq $previousHash) { $seen = $seen + 1 } else { $seen = 1 }
 
     $result = [pscustomobject]@{
-        complete    = $false
-        reason      = ''
-        text        = (Remove-TrackingMarker -Text $candidate -Marker $Marker)
-        hash        = $hash
-        markerCount = $report.count
-        seeded      = $true
-        seenTicks   = $seen
+        complete      = $false
+        reason        = ''
+        text          = ((Remove-TrackingMarker -Text $candidate -Marker $Marker))
+        hash          = $hash
+        markerCount   = $report.count
+        seeded        = $true
+        seenTicks     = $seen
+        segmentCount  = $segments.Count
+        segmentHashes = @($segments | ForEach-Object { Get-TrackingTextHash $_ })
+    }
+    if ($segmentIndexes.Count -gt 0 -and $segments.Count -gt 0) {
+        $result.text = ($segments -join "`n`n").Trim()
     }
 
     if ($distinct.Count -gt 1) { $result.reason = 'several_answers_carry_the_marker'; return $result }
@@ -1024,6 +1110,8 @@ function Start-TrackedRequest {
     }
 
     $storePathResolved = if ([string]::IsNullOrWhiteSpace($StorePath)) { Get-TrackingStorePath -Config $Config } else { [System.IO.Path]::GetFullPath($StorePath) }
+    $storeLock = Enter-TrackingStoreLock -StorePath $storePathResolved
+    try {
     $store = Read-TrackingStore -Path $storePathResolved
 
     $binding = Resolve-TrackingTab -Config $Config -Target $target -Orca $Orca
@@ -1082,23 +1170,37 @@ function Start-TrackedRequest {
     Save-TrackingStore -Path $storePathResolved -Store $store
 
     $composerRef = $null
-    $snapRaw = Invoke-RelayOrca -Orca $Orca -Argv @('snapshot', '--page', $binding.pageId, '--interactive', '--compact', '--json')
-    $snapshot = ConvertFrom-RelayEnvelope -Json $snapRaw -What 'orca snapshot'
-    $refs = Get-RelayField $snapshot 'refs'
-    if ($null -eq $refs) { throw (New-RelayFailure 'RLY023' 'the snapshot contained no element refs') }
-    $composer = Select-ComposerRef -Refs $refs `
-        -RoleRegex ([string](Get-RelayField $target 'composerRole')) `
-        -NameRegex ([string](Get-RelayField $target 'composerName')) `
-        -Index (Get-RelayField $target 'composerIndex')
-    $composerRef = "@$($composer.ref)"
+    # A destination may pin its message box by an exact DOM selector instead of
+    # by role and name: one signed-in page renders the composer as a bare
+    # contenteditable div with no accessible role or name, so no snapshot ref
+    # can match it and `fill --element <selector>` is the only honest handle.
+    $composerSelector = [string](Get-RelayField $target 'composerSelector')
+    if (-not [string]::IsNullOrWhiteSpace($composerSelector)) {
+        $composerRef = $composerSelector
+    }
+    else {
+        $snapRaw = Invoke-RelayOrca -Orca $Orca -Argv @('snapshot', '--page', $binding.pageId, '--interactive', '--compact', '--json')
+        $snapshot = ConvertFrom-RelayEnvelope -Json $snapRaw -What 'orca snapshot'
+        $refs = Get-RelayField $snapshot 'refs'
+        if ($null -eq $refs) { throw (New-RelayFailure 'RLY023' 'the snapshot contained no element refs') }
+        $composer = Select-ComposerRef -Refs $refs `
+            -RoleRegex ([string](Get-RelayField $target 'composerRole')) `
+            -NameRegex ([string](Get-RelayField $target 'composerName')) `
+            -Index (Get-RelayField $target 'composerIndex')
+        $composerRef = "@$($composer.ref)"
+    }
 
     $sendKey = [string](Get-RelayField $target 'sendKey')
     $sendRef = [string](Get-RelayField $target 'sendRef')
-    $submitArgv = if ([string]::IsNullOrWhiteSpace($sendRef)) {
-        @('keypress', '--page', $binding.pageId, '--key', $sendKey)
+    $sendSelector = [string](Get-RelayField $target 'sendSelector')
+    $submitArgv = if (-not [string]::IsNullOrWhiteSpace($sendSelector)) {
+        @('click', '--page', $binding.pageId, '--element', $sendSelector)
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($sendRef)) {
+        @('click', '--page', $binding.pageId, '--element', $sendRef)
     }
     else {
-        @('click', '--page', $binding.pageId, '--element', $sendRef)
+        @('keypress', '--page', $binding.pageId, '--key', $sendKey)
     }
 
     [void](Invoke-RelayOrca -Orca $Orca -Argv @('fill', '--page', $binding.pageId, '--element', $composerRef, '--value-stdin') -Stdin $prompt)
@@ -1169,6 +1271,8 @@ function Start-TrackedRequest {
     $plan.note = 'sent once, and the marker turn was confirmed on the page'
     $plan.delivery = New-TrackingDeliveryPlan -Record $record -ResultsTo ([string](Get-RelayField $Config 'resultsTo'))
     return [pscustomobject]$plan
+    }
+    finally { Exit-TrackingStoreLock -Lock $storeLock }
 }
 
 function Invoke-TrackingTick {
@@ -1193,6 +1297,10 @@ function Invoke-TrackingTick {
     if ($null -eq $Orca) { $Orca = ${function:Invoke-OrcaCommand} }
 
     $resolvedStore = if ([string]::IsNullOrWhiteSpace($StorePath)) { Get-TrackingStorePath -Config $Config } else { [System.IO.Path]::GetFullPath($StorePath) }
+    # The whole tick is one read-modify-write of the shared store, so it runs
+    # under the store lock: several scheduled runs can arrive at the same minute.
+    $storeLock = Enter-TrackingStoreLock -StorePath $resolvedStore
+    try {
     $store = Read-TrackingStore -Path $resolvedStore
     $scriptPath = Join-Path $PSScriptRoot 'Relay-Tracked.ps1'
     $settleTicks = [int](Get-RelayField $Config 'settleTicks')
@@ -1391,10 +1499,12 @@ function Invoke-TrackingTick {
         Set-TrackedPath -Record $record -Path 'anchor.turnHash' -Value (Get-TrackingTextHash ([string]$turns[$anchorIndex]))
 
         # 4. Collect.
-        $decision = Test-TrackingCompletion -Record $record -Model $model -Marker $marker -SettleTicks $settleTicks
+        $decision = Test-TrackingCompletion -Record $record -Model $model -Marker $marker -SettleTicks $settleTicks -AnchorTurnIndex $anchorIndex
         Set-TrackedPath -Record $record -Path 'collect.candidateHash' -Value $decision.hash
         Set-TrackedPath -Record $record -Path 'collect.seenTicks' -Value $(if ($decision.seeded) { $decision.seenTicks } else { 0 })
         Set-TrackedPath -Record $record -Path 'collect.reason' -Value $decision.reason
+        Set-TrackedPath -Record $record -Path 'replies.segmentCount' -Value ([int]$decision.segmentCount)
+        Set-TrackedPath -Record $record -Path 'replies.segments' -Value @($decision.segmentHashes)
         if ($null -ne $model.streaming) { Set-TrackedPath -Record $record -Path 'collect.streaming' -Value $model.streaming }
         $saved = $true
         $result.note = 'waiting: ' + $decision.reason
@@ -1528,6 +1638,8 @@ function Invoke-TrackingTick {
 
     if ($saved) { Save-TrackingStore -Path $resolvedStore -Store $store }
     return @($results.ToArray())
+    }
+    finally { Exit-TrackingStoreLock -Lock $storeLock }
 }
 
 function Set-TrackedRequestRebind {
@@ -1551,6 +1663,8 @@ function Set-TrackedRequestRebind {
     if (Test-TrackingTerminal -Record $record) {
         throw (New-RelayFailure 'RLY423' "request $RequestId is $([string](Get-RelayField $record 'state')); a finished request is never rebound")
     }
+    $storeLock = Enter-TrackingStoreLock -StorePath $resolvedStore
+    try {
     $target = Resolve-RelayTarget -Config $Config -Destination ([string](Get-RelayField $record 'destination'))
     $binding = Resolve-TrackingTab -Config $Config -Target $target -Orca $Orca
     $current = [string](Get-RelayField $record 'conversationFingerprint')
@@ -1572,6 +1686,8 @@ function Set-TrackedRequestRebind {
     Add-TrackingEvent -Record $record -Code 'rebound' -Detail 'operator rebound this request to another conversation that carries its marker turn' -Now $Now
     Save-TrackingStore -Path $resolvedStore -Store $store
     return [pscustomobject]@{ requestId = $RequestId; changed = $true; note = 'rebound to the open conversation' }
+    }
+    finally { Exit-TrackingStoreLock -Lock $storeLock }
 }
 
 function Set-TrackedRequestAbandoned {
@@ -1583,6 +1699,8 @@ function Set-TrackedRequestAbandoned {
         [switch]$Execute
     )
     $resolvedStore = if ([string]::IsNullOrWhiteSpace($StorePath)) { Get-TrackingStorePath -Config $Config } else { [System.IO.Path]::GetFullPath($StorePath) }
+    $storeLock = Enter-TrackingStoreLock -StorePath $resolvedStore
+    try {
     $store = Read-TrackingStore -Path $resolvedStore
     $record = Get-TrackingRequest -Store $store -RequestId $RequestId
     if (Test-TrackingTerminal -Record $record) {
@@ -1594,6 +1712,8 @@ function Set-TrackedRequestAbandoned {
     Set-TrackingState -Record $record -State 'abandoned' -Detail 'closed by the operator' -Now $Now
     Save-TrackingStore -Path $resolvedStore -Store $store
     return [pscustomobject]@{ requestId = $RequestId; changed = $true; note = 'closed locally; run a tick with -Execute to remove its temporary automation' }
+    }
+    finally { Exit-TrackingStoreLock -Lock $storeLock }
 }
 
 function Get-TrackingStatus {
@@ -1647,7 +1767,7 @@ function Test-TrackingPrecheck {
 }
 
 Export-ModuleMember -Function Set-TrackedPath, Get-TrackedPath, New-TrackingMarker, New-TrackedPrompt,
-Get-TrackingStorePath, Read-TrackingStore, Save-TrackingStore, Get-TrackingRequest, Find-TrackingOutstanding,
+Get-TrackingStorePath, Enter-TrackingStoreLock, Exit-TrackingStoreLock, Read-TrackingStore, Save-TrackingStore, Get-TrackingRequest, Find-TrackingOutstanding,
 Test-TrackingLive, Test-TrackingTerminal, Add-TrackingEvent, Set-TrackingState,
 Get-TrackingConversationFingerprint, ConvertTo-TrackingPageModel, Read-TrackingPageModel,
 Get-TrackingMarkerReport, Remove-TrackingMarker, Get-TrackingTextHash, New-TrackingRecord,

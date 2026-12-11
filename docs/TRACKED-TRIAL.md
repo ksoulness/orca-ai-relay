@@ -34,6 +34,24 @@ carries it. That single rule settles reused wording, stale answers, and answers
 still being streamed. The marker line is removed before the answer is handed
 back, so the requester never sees it.
 
+## One reply, several bubbles
+
+Some chat pages render one answer as **several distinct assistant messages** —
+bubbles, not paragraphs inside one bubble — and a reader sees them as one reply
+in order. The marker goes on the last of them, because that is where the answer
+actually ends.
+
+When `observe.readExpression` also returns `answerTurns`, a tick collects every
+answer whose turn is the request's own turn (or a later one), in page order,
+strips the marker line from whichever bubble carried it, and hands the whole
+thing back joined by a blank line. `replies.segmentCount` and
+`replies.segments` (hashes, never text) record how many bubbles were joined, and
+`-Mode status` keeps showing the one answer file. Ambiguity rules are unchanged
+and still win: two *different* answers carrying the marker, or the marker twice
+in one bubble, is a refusal, never a concatenation. Without `answerTurns` the
+previous behaviour stands exactly as it was: the last marker-carrying bubble is
+the answer.
+
 ## The shape of one request
 
 | state | meaning | what a tick does |
@@ -138,6 +156,22 @@ The precheck is the safety net for a leaked automation: it exits non-zero as
 soon as the request is finished, so even an automation that could not be removed
 becomes an inert skip instead of a loop.
 
+### Several requests at once: the store is locked
+
+The store is one file, and every scheduled tick is its own process: each reads
+the whole file, changes one record and writes it back. Run two or more requests
+at the same time without a lock and the last writer wins, silently dropping the
+other's update — an eight-page live pass lost two finished records that way,
+after their automations had already removed themselves and their receipts had
+already arrived. Nothing double-sent (each send is confirmed against the page),
+but the local record no longer matched reality.
+
+So `start`, `tick`, `abandon` and `rebind` all take one machine-wide named mutex
+per store for the whole read-modify-write. It is a mutex, not a lock file, so a
+crashed process cannot leave a stale lock; a run that cannot get the lock within
+the wait (120 s) exits with `RLY427` instead of writing, and the next tick
+retries. The cost is only that concurrent ticks take turns.
+
 ## Configuration
 
 ```json
@@ -193,9 +227,36 @@ page and must return (or JSON-encode) an object with:
 
 - `turns` — the user messages, oldest first;
 - `answers` — the assistant messages, oldest first;
+- `answerTurns` — optional, which user turn each answer belongs to (0-based,
+  same length as `answers`). This is what lets several assistant bubbles be
+  joined back into the one reply the chat gave; see
+  [One reply, several bubbles](#one-reply-several-bubbles);
 - `complete` — optional, a trustworthy "this answer is finished" signal;
 - `streaming` — optional, true while the page is still writing;
 - `send` — optional, `{ "status": "ok" | "quota_exceeded" | "disabled" | "ambiguous", "detail": "..." }`.
+
+Two page shapes need one extra key each in the destination itself, because they
+cannot be described by role and name at all:
+
+| key | meaning |
+| --- | --- |
+| `composer.selector` | the message box as a whole CSS/`xpath=` selector, for a page whose composer has no accessible role or name (a bare `contenteditable` div). It wins over `roleRegex`/`nameRegex`, and the snapshot is skipped for that destination. |
+| `send.selector` | the send button as a whole CSS/`xpath=` selector, for a page that sends only through a button. It is clicked instead of pressing `send.key`. |
+
+### Reading text a page has scrolled away from
+
+A virtualised page renders only what is on screen: an off-screen message keeps
+its element but `innerText` comes back empty, while `textContent` still holds
+the words. One measured page did exactly that, and a read expression that used
+`innerText` alone reported "the marker turn is gone" and closed a perfectly live
+request as `manual_intervention`. Read with the fallback, and prefer the variant
+that keeps line breaks:
+
+```js
+const txt = n => { if (!n) return ''; const a = (n.innerText || '').trim();
+  const b = (n.textContent || '').trim(); if (!a) return b; if (!b) return a;
+  return (b.split('\n').length > a.split('\n').length) ? b : a; };
+```
 
 `conversationRegex` picks the conversation key out of the tab URL (whole match
 if it has no capture group, group 1 otherwise, or the group `conversationGroup`
@@ -281,6 +342,10 @@ Either way the record says `verifiable: false`.
 | the process dies mid-send | next tick proves the turn or closes as `uncertain_dispatch` |
 | the store cannot be read | `RLY425`: refused; `state.json.bak` beside it is the last good copy |
 | the temporary automation cannot be removed | recorded, retried on the next tick, and the precheck makes it inert |
+| the page virtualises and an off-screen turn reads back empty | read `textContent` as the fallback, as above; with `innerText` alone a live request is closed as `manual_intervention` |
+| several requests are in flight and a tick cannot take the store lock | `RLY427`, that run writes nothing and the next tick retries |
+| the whole conversation renders one answer as several bubbles | joined in page order when `observe.answerTurns` is provided; otherwise the last marker bubble is the answer |
+| the origin message was not addressed to the relay bot | the reply is refused by Orca (`bot_reply_not_yours`), recorded as an unconfirmed handback; the request needs an origin sent **to the bot** |
 
 ## The deadline race, and the one manual recovery
 
@@ -315,10 +380,87 @@ state detail says `(late recovery read, after the deadline)`, and `-Mode status`
 prints `lateReads=<n>`. A handback produced that way also says so in its own
 result note, so nobody can read it later as a scheduled delivery.
 
+## Eight signed-in pages, run live
+
+One pass covered every destination the relay workspace keeps open: `Dot`, `gpt`,
+`Muse网页`, `Hark`, `AGY`, `Claude`, `豆包` and `DeepSeek`. Each got its own
+adapter (composer, submit path, read expression), its own request record, its own
+one-minute automation and its own originating message. Every prompt was benign,
+short, and identical in shape: a numbered list (100 or 200 lines) with a
+`CHECK-FIRST` first line, a `CHECK-MIDDLE` middle line and a `CHECK-FINAL` last
+line, so order, tail and completeness can be checked without reading anything
+private. Nothing about the conversations themselves is recorded here: no URLs, no
+page or message ids, no text.
+
+| destination | sent | marker turn | completion | bubbles joined | answer | checks | receipt | automation gone |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `Dot` | once | confirmed | quiescence | 3 | 131 lines / 2066 chars | first, middle, final | yes | yes |
+| `gpt` | once | confirmed | page signal | 1 | 100 lines / 1028 chars | first, middle, final | yes | yes |
+| `gpt` (heavier retry) | once | confirmed | page signal | 1 | 200 lines / 2529 chars | first, middle, final | yes | yes |
+| `Muse网页` | once | confirmed | page signal | 1 | 100 lines / 1031 chars | first, middle, final | yes | yes |
+| `AGY` | once | confirmed | quiescence | 1 | 100 lines / 1228 chars | first, middle, final | yes | yes |
+| `Claude` | once | confirmed | page signal | 1 | 100 lines / 1177 chars | first, middle, final | yes | yes |
+| `豆包` | once | confirmed | quiescence | 1 | 100 lines / 1422 chars | first, middle, final | yes | yes |
+| `DeepSeek` | once | confirmed | quiescence | 1 | 100 lines / 1034 chars | first, middle, final | yes | yes |
+| `Hark` | once (+1 bounded retry) | confirmed | none — the page refuses the marker | 1 | short refusal, no marker | — | no | yes (abandoned) |
+
+Seven of eight therefore ran the whole path: resolve, one send, marker turn
+confirmed on the page, scheduled collection, one handback with a receipt, exactly
+one automation created and removed. What each page needed, briefly:
+
+- `Dot` — bubbles are two different `article` shapes (self vs assistant) and the
+  list virtualises: off-screen turns only expose `textContent`, so the read
+  expression needs the fallback above or a live request looks like it vanished.
+  It also splits one reply across three assistant bubbles; the joined handback
+  kept page order, and the marker only ever sat on the last bubble.
+- `gpt` — its own per-turn state attribute is a real completion signal, so the
+  answer is delivered on the read that sees `complete`, without waiting for
+  quiescence.
+- `Muse网页` — role attributes carry user/assistant, `aria-busy` is a real
+  streaming signal, and the answer body has its own element.
+- `AGY` — the composer is an unnamed `contenteditable` (hence
+  `composer.selector`), the send button is the only submit (hence
+  `send.selector`), and the answer element renders with `white-space: normal`,
+  so `innerText` collapses every line: the newline-preserving read is required
+  or the marker never counts as the last line.
+- `Claude` — `data-is-streaming` on the assistant row is a real signal.
+- `豆包` — no accessible textbox at all in the interactive snapshot; the editor is
+  a bare ProseMirror `contenteditable`, so `composer.selector` again, and user
+  vs assistant are told apart by the send-boundary attribute.
+- `DeepSeek` — plain class-based DOM, user messages have no markdown body, answers
+  do.
+- `Hark` — the send and the marker turn worked, but that page's own assistant
+  refused twice, in plain words, to emit the completion line ("the list yes, the
+  RELAY validation line no: Hark is not part of this kind of relay"). Without the
+  marker no answer can ever be attributed, so the request was closed by hand
+  rather than left to time out. Multi-bubble and slow generation are therefore
+  **unobserved** for Hark, and so is delivery.
+
+One routing fact this pass settled, and it is the one that would otherwise
+silently spoil a handback: a scheduled tick runs as the bot, and Orca refuses a
+reply from it to a message that was not addressed to that bot
+(`bot_reply_not_yours`). An originating message addressed to the worker session
+therefore cannot be answered by the relay — the first request of this pass did
+exactly that and ended `delivered` with `uncertain: true` and no receipt. The fix
+is on the orchestration side, not in the relay: the request's origin has to be a
+message that was sent **to the relay bot**. That is how all eight destinations
+were finally run, and it is why every handback above carries a receipt.
+
+Also worth recording: generation was faster than the schedule on every page that
+answered, so "still streaming across two consecutive one-minute polls" was not
+observed anywhere, including on the two heavier 200-line prompts. What the polls
+did show is the intended sequence — a first read that waits for stability (or
+sees the page signal) and a later read that completes. Two records
+(`Muse网页` and `Claude`) lost their own store update to the concurrent-write bug
+described above; their receipts had already been produced, so both were
+reconciled from the originating chat and the reconciliation is recorded as an
+event in the store, not passed off as a scheduled write.
+
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-88 cases in `tests/Run-Tracked-Tests.ps1`, plus the raw suite and the data
+94 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
+bare-selector composer and the store lock), plus the raw suite and the data
 audit. Verified by reading the installed CLI (`orca 1.4.304`):
 `orca automations create|edit|remove|list|show|trigger-options --help`, and
 `orca orchestration reply --help` (`--id`, `--body-file`, `--from`).

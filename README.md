@@ -72,6 +72,17 @@ changes unless a config says so:
   documented deadline. The outcome is written to the local store *before* the
   removal, because removal also deletes the automation's run history. No
   permanent scheduler, no daemon.
+- **one reply, however many bubbles the page uses** — when a destination's read
+  expression also reports which user turn each answer belongs to, the several
+  assistant bubbles of one answer are handed back together, in page order, with
+  the marker stripped once;
+- **a store lock** — several requests can be in flight at once, and each tick is
+  its own process, so the whole read-modify-write takes a machine-wide mutex
+  instead of letting the last writer win.
+
+Two page shapes need one extra key each: `composer.selector` for a message box
+with no accessible role or name at all, and `send.selector` for a page that only
+sends through a button. Both are described in the trial's own document.
 
 A config opts in with a `tracking` block; the raw one-shot then refuses that
 file instead of quietly ignoring the block, and the tracked entry point refuses
@@ -242,7 +253,10 @@ docs/TRACKED-TRIAL.md       the opt-in tracked trial: states, codes, live trial 
 
 ## Validation
 
-Offline only: synthetic fixtures, an injected fake invoker, no live sends.
+The suites below are offline: synthetic fixtures, an injected fake invoker, no
+live sends. A separate live pass ran all eight destinations end to end — one
+send, the marker turn, scheduled collection, one receipt, one automation removed
+— and is recorded, redacted, in [docs/VALIDATION.md](docs/VALIDATION.md).
 
 ```powershell
 pwsh -NoProfile -File .\tests\Run-Tests.ps1 -IncludeAudit

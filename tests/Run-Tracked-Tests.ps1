@@ -95,7 +95,10 @@ function New-PageModel {
         $Complete = $null,
         $Streaming = $null,
         [string]$SendStatus = 'ok',
-        [string]$SendDetail = ''
+        [string]$SendDetail = '',
+        # Which user turn each answer belongs to, when a page renders one
+        # answer as several assistant bubbles.
+        [object[]]$AnswerTurns = @()
     )
     $doc = [ordered]@{
         turns    = @($Turns)
@@ -103,6 +106,7 @@ function New-PageModel {
         complete = $Complete
         streaming = $Streaming
     }
+    if ($AnswerTurns.Count -gt 0) { $doc['answerTurns'] = @($AnswerTurns) }
     if ($SendStatus -ne 'ok' -or -not [string]::IsNullOrWhiteSpace($SendDetail)) {
         $doc['send'] = [ordered]@{ status = $SendStatus; detail = $SendDetail }
     }
@@ -557,6 +561,33 @@ Test-Case 'start: the marker never appears in a command line' {
     }
 }
 
+Test-Case 'start: an exact composer selector replaces the snapshot ref and its send button is clicked' {
+    # One real page exposes its message box as a bare contenteditable div with
+    # no accessible role and no name, so no snapshot ref can ever match it.
+    # A configured selector is used as-is, and the configured send button is
+    # clicked instead of pressing Enter.
+    $dir = New-TempDir
+    $cfgPath = New-TrackedConfigPath -StorePath $dir -Mutate {
+        param($doc)
+        $dot = $doc.targets.Dot
+        $dot.composer | Add-Member -NotePropertyName 'selector' -NotePropertyValue 'div.editor[contenteditable="true"]' -Force
+        $dot.send | Add-Member -NotePropertyName 'selector' -NotePropertyValue 'button[data-testid="send"]' -Force
+    }
+    $cfg = Get-TrackingConfig -Path $cfgPath
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    $result = Start-TrackedRequest @trackArgs
+    Assert-Equal 'sent' $result.state
+    $fills = Get-TrackedCalls 'fill '
+    Assert-Equal 1 $fills.Count
+    Assert-Contains ($fills[0].argv -join ' ') 'div.editor[contenteditable="true"]' 'the selector is the element handle'
+    Assert-False (($fills[0].argv -join ' ').Contains('@e')) 'no snapshot ref is used'
+    Assert-Equal 0 (Get-TrackedCalls 'snapshot').Count 'no snapshot is needed at all'
+    Assert-Equal 0 (Get-TrackedCalls 'keypress').Count 'the send button is clicked, not Enter'
+    Assert-Equal 1 (Get-TrackedCalls 'click ').Count
+    Assert-Contains ((Get-TrackedCalls 'click ')[0].argv -join ' ') 'button[data-testid="send"]'
+}
+
 Test-Case 'start: an unconfirmed submit stops without resending' {
     $dir = New-TempDir
     $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
@@ -711,6 +742,81 @@ Test-Case 'tick: a page-assembled multi-part answer is delivered verbatim' {
     $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
     $delivered = [System.IO.File]::ReadAllText($record.replies.answerPath)
     Assert-Equal "Part one, with a `"quoted`" word.`n`nPart two ends here." $delivered
+}
+
+Test-Case 'tick: one reply split into several assistant bubbles is joined in order' {
+    # A real page may render one answer as several distinct assistant messages
+    # (not paragraphs inside one bubble). Only the last of them carries the
+    # marker, and the reply a reader sees is all of them, in order.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) `
+            -Answers @('Bubble one.', 'Bubble two.', "Bubble three.`n$($script:FixedMarker)") `
+            -AnswerTurns @(0, 0, 0) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'delivered' $tick.state
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $delivered = [System.IO.File]::ReadAllText($record.replies.answerPath)
+    Assert-Equal "Bubble one.`n`nBubble two.`n`nBubble three." $delivered 'every bubble, in order, marker stripped'
+    Assert-Equal 3 $record.replies.segmentCount 'the record says how many bubbles were joined'
+    Assert-Equal 3 @($record.replies.segments).Count
+    Assert-Contains $tick.delivery 'orchestration reply' 'still handed back on the originating message'
+    Assert-Equal 1 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'tick: bubbles from an earlier turn are never collected' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $turns = @('An earlier question', $script:TurnText)
+    $script:Tracked.pages = @(New-PageModel -Turns $turns `
+            -Answers @('An earlier answer.', "The new answer.`n$($script:FixedMarker)") `
+            -AnswerTurns @(0, 1) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    [void](Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]'2031-01-01T00:01:00Z'))
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $delivered = [System.IO.File]::ReadAllText($record.replies.answerPath)
+    Assert-Equal 'The new answer.' $delivered 'only the bubbles of this request''s turn'
+    Assert-Equal 1 $record.replies.segmentCount
+}
+
+Test-Case 'tick: without answer turns the last marker bubble alone is delivered' {
+    # The older behaviour has to survive unchanged for a page that offers no
+    # turn mapping at all.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) `
+            -Answers @('Bubble one.', "Bubble two.`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    [void](Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]'2031-01-01T00:01:00Z'))
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $delivered = [System.IO.File]::ReadAllText($record.replies.answerPath)
+    Assert-Equal 'Bubble two.' $delivered 'nothing is joined without a turn mapping'
+    Assert-Equal 1 $record.replies.segmentCount
+}
+
+Test-Case 'tick: two bubbles carrying the marker stay ambiguous even with answer turns' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) `
+            -Answers @("first`n$($script:FixedMarker)", "second`n$($script:FixedMarker)") `
+            -AnswerTurns @(0, 0) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Contains $tick.note 'several_answers_carry_the_marker'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
 }
 
 Test-Case 'tick: the documented deadline closes the request and stops collection' {
@@ -1410,6 +1516,44 @@ Test-Case 'restart: the store on disk is the whole identity of the request' {
     Assert-True ((Test-Path -LiteralPath $reloaded.replies.answerPath) -or $true) 'the answer path is reserved under the store'
 }
 
+Test-Case 'store lock: a second run on the same store is refused, not merged over the first' {
+    # Several requests can be in flight at once and every scheduled tick is its
+    # own process: the store is one file, so the whole read-modify-write has to
+    # be serialised, or the last writer silently drops the other's update. A
+    # Windows mutex keeps the refusal real across processes; a second thread
+    # stands in for the second run here.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $modulePath = Join-Path $repoRoot 'scripts\Relay-Tracked.psm1'
+    $dotPath = Join-Path $repoRoot 'scripts\DotRelay.psm1'
+    $held = Enter-TrackingStoreLock -StorePath $dir -TimeoutMs 2000
+    try {
+        $job = Start-ThreadJob -ArgumentList $modulePath, $dotPath, $dir -ScriptBlock {
+            param($modulePath, $dotPath, $dir)
+            Import-Module $dotPath -Force
+            Import-Module $modulePath -Force
+            try {
+                $lock = Enter-TrackingStoreLock -StorePath $dir -TimeoutMs 300
+                Exit-TrackingStoreLock -Lock $lock
+                'acquired'
+            }
+            catch { $_.Exception.Message }
+        }
+        $outcome = @(Receive-Job -Job $job -Wait)
+        Remove-Job -Job $job -Force
+        Assert-Contains ($outcome -join ' ') 'RLY427' 'a second run is refused instead of writing over the first'
+    }
+    finally { Exit-TrackingStoreLock -Lock $held }
+    # Once released, the same store is usable again.
+    $again = Enter-TrackingStoreLock -StorePath $dir -TimeoutMs 5000
+    Assert-True $again.acquired
+    Exit-TrackingStoreLock -Lock $again
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    $result = Start-TrackedRequest @trackArgs
+    Assert-Equal 'sent' $result.state 'sending still works with the lock released'
+}
+
 Test-Case 'privacy: the store holds the fingerprint, not the conversation URL' {
     $dir = New-TempDir
     $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
@@ -1512,3 +1656,4 @@ if ($script:Failed -gt 0) {
     exit 1
 }
 exit 0
+
