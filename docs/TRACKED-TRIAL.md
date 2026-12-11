@@ -100,6 +100,33 @@ tracking: it shows the card exists and survives the trip, not that the
 one-minute tick completes, hands back and removes its own automation on it. That
 last part is still a coordinated live run away.
 
+### Headings and list numbers are content, not decoration
+
+A card is not a pile of rows. Read as rows alone, a card loses two things a reader
+sees: its **headings** (the card's title, and any heading between sections) and
+the **numbers** of an ordered list. A page that can report more than bare text
+therefore reports its card as an ordered sequence of blocks,
+`{ kind: 'text' | 'list', … }`, with each list's own `<ol>`/`<ul>` semantics; the
+trial composes the handback from those blocks and keeps both.
+
+The numbering rule is HTML's, never a guess:
+
+- an `<ol start="4">` numbers from 4, and a `<li value="7">` resets to 7 with the
+  next item continuing from 8;
+- a list whose items already carry their own numbers is **not** numbered again;
+- a `<ul>`, or a list whose markup says nothing about ordering, gets **no**
+  numbers at all — an unmarked list is reported as unordered rather than guessed
+  into an ordered one;
+- each block stays its own paragraph and each item its own line, so list
+  boundaries survive exactly as the card drew them.
+
+Measured read-only on the card that page had already produced, comparing the old
+rows-only handback with the block composition of the very same card: 9 non-empty
+lines before, 11 after — exactly the two heading lines added — with 8 numbered
+lines and the item text byte-for-byte unchanged (equal hashes over the item
+texts). Cardinality (`6,2`) and anchoring are untouched by any of this: the same
+one-card-per-turn rule and the same baseline-anchored turn decide completion.
+
 ## One reply, several bubbles
 
 Some chat pages render one answer as **several distinct assistant messages** —
@@ -616,7 +643,7 @@ recorded as an event in the store, not passed off as a scheduled write.
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-109 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
+111 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
 block-to-line reconstruction, the native-summary completion path, the
 bare-selector composer and the store lock),
 plus the raw suite, the data audit and the page-side boundary rule in

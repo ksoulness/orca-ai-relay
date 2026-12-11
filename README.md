@@ -87,9 +87,11 @@ changes unless a config says so:
   the marker but renders a summary card of its own, a destination can be switched
   to `native-summary` completion: nothing is appended to the question, the anchor
   is the turn that newly appeared after a recorded baseline, and the answer only
-  counts when exactly one card of the expected shape belongs to that turn. It is
-  opt-in per destination, it never treats an ordinary unmarked answer as finished,
-  and the marker stays the default everywhere else.
+  counts when exactly one card of the expected shape belongs to that turn. The
+  card is handed back the way it reads: headings kept, ordered lists numbered
+  from the DOM's own `<ol start>`/`<li value>` and never twice, unordered lists
+  left unnumbered. It is opt-in per destination, it never treats an ordinary
+  unmarked answer as finished, and the marker stays the default everywhere else.
 
 Two page shapes need one extra key each: `composer.selector` for a message box
 with no accessible role or name at all, and `send.selector` for a page that only

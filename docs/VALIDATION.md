@@ -361,6 +361,23 @@ waits for; it does not show that the *scheduled* native-summary path completes,
 hands back and cleans up, which is still unproven and needs its own coordinated
 live run with a single temporary monitor.
 
+The scheduled native-summary path was then confirmed live by the operator: one
+request, handback to its own originating chat, and the temporary rule gone
+afterwards. That run also showed what the card reader was losing — the web card
+displays its headings and its `1..6` / `1..2` list numbers, while the delivered
+text carried the six and two rows without either. The reader now reports the card
+as ordered blocks (headings included, each list with its `<ol>`/`<ul>` semantics,
+`<ol start>` and `<li value>` honoured, no numbering where the site numbers its
+own items or the list is unordered) and the handback is composed from those.
+
+Re-read read-only on the card that run had already produced, comparing the old
+rows-only handback with the block composition of the same card (counts and hashes
+only, no text): 9 non-empty lines before and 11 after, exactly two heading lines
+added, 8 numbered lines, item counts still `6,2`, and the item text unchanged —
+equal hashes over the item texts. Cardinality and anchoring validation were not
+touched, and that test was not re-sent: the numbers come from re-reading the turn
+already on the page.
+
 One independent run by a second operator is included above as its own row. It
 used the **same bound ordinary `gpt` conversation** as this pass, in the same
 page and the same thread — not another conversation — and it is listed separately
@@ -404,8 +421,8 @@ generation only where a pending state was actually observed across minutes:
 - `Hark`'s polls were pending for the reason given above — the marker never
   arrived at all — which is a refusal, not a slow answer.
 
-The offline suites were re-run after these changes: 109 tracked cases, 59 raw
-cases, the data audit and the nine page-text cases under node, all passing.
+The offline suites were re-run after these changes: 111 tracked cases, 59 raw
+cases, the data audit and the eleven page-text cases under node, all passing.
 
 The native-summary mode added for one page is covered the same way, with the page
 faked: nothing is appended to the question, the anchor is the turn beyond the

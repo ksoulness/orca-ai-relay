@@ -10,19 +10,39 @@
 // the helper decides.
 
 const path = require('path');
-const { blocksOf, messageOf } = require(path.join(__dirname, '..', 'templates', 'page-text.js'));
+const { blocksOf, messageOf, listBlockOf, summaryBlocksOf } = require(path.join(__dirname, '..', 'templates', 'page-text.js'));
 
-function node(tag, options = {}) {
-    const element = {
-        nodeType: 1,
-        tagName: String(tag).toUpperCase(),
-        childNodes: [],
-        parentElement: null,
-        innerText: options.innerText === undefined ? '' : options.innerText,
-        _display: options.display || 'block',
-        _whiteSpace: options.whiteSpace || 'normal',
-        _visibility: options.visibility || 'visible',
-    };
+// The smallest stand-in for an element: the tags, the attributes and the few
+// style values the helper reads, plus `children`, `getAttribute` and a very
+// small `querySelector` (only the "is there a list in here" question is asked).
+const elementPrototype = {
+    get children() { return this.childNodes.filter(child => child.nodeType === 1); },
+    getAttribute(name) { return name in this._attributes ? this._attributes[name] : null; },
+    querySelector(selector) {
+        const wanted = String(selector).split(',').map(part => part.trim().toLowerCase());
+        const search = el => {
+            for (const child of el.children) {
+                if (wanted.includes(String(child.tagName).toLowerCase())) { return child; }
+                const deeper = search(child);
+                if (deeper) { return deeper; }
+            }
+            return null;
+        };
+        return search(this);
+    },
+};
+
+function node(tag, options = {}, attributes = {}) {
+    const element = Object.create(elementPrototype);
+    element.nodeType = 1;
+    element.tagName = String(tag).toUpperCase();
+    element.childNodes = [];
+    element.parentElement = null;
+    element.innerText = options.innerText === undefined ? '' : options.innerText;
+    element._display = options.display || 'block';
+    element._whiteSpace = options.whiteSpace || 'normal';
+    element._visibility = options.visibility || 'visible';
+    element._attributes = attributes;
     return element;
 }
 
@@ -144,6 +164,63 @@ check('messageOf prefers rendered text and falls back to blocks', () => {
     const scrolledAway = node('div', { display: 'block', innerText: '' });
     add(scrolledAway, add(node('div', { display: 'block' }), txt('第1项：甲')), add(node('div', { display: 'block' }), txt('第2项：乙')));
     assertEqual({ blocks: ['第1项：甲', '第2项：乙'] }, messageOf(scrolledAway));
+});
+
+// 10. A list is reported with the DOM's own ordering semantics, never with a
+//     guessed index.
+check('an ordered list keeps its semantics and its start', () => {
+    const list = node('ol');
+    add(list, add(node('li'), txt('第一')), add(node('li'), txt('第二')), add(node('li'), txt('第三')));
+    const block = listBlockOf(list);
+    assertEqual(true, block.ordered, 'ordered');
+    assertEqual(1, block.start, 'start defaults to 1');
+    assertEqual(3, block.items.length, 'item count');
+    assertEqual([null, null, null], block.values, 'no per-item values in the markup');
+    assertEqual(false, block.numbered, 'the item text carries no index of its own');
+
+    const shifted = node('ol', {}, { start: '4' });
+    add(shifted, add(node('li'), txt('丁')), add(node('li'), txt('戊')));
+    assertEqual(4, listBlockOf(shifted).start, 'the start attribute is read');
+
+    const valued = node('ol');
+    add(valued, add(node('li', {}, { value: '7' }), txt('庚')), add(node('li'), txt('辛')));
+    assertEqual([7, null], listBlockOf(valued).values, 'li value is read where the markup gives it');
+
+    const unordered = node('ul');
+    add(unordered, add(node('li'), txt('甲')));
+    assertEqual(false, listBlockOf(unordered).ordered, 'a ul is not ordered');
+
+    const already = node('ol');
+    add(already, add(node('li'), txt('1. 甲')), add(node('li'), txt('2. 乙')));
+    assertEqual(true, listBlockOf(already).numbered, 'items that number themselves say so');
+});
+
+// 11. A card is reported in reading order: its title, each list, and the heading
+//     between them; a wrapper that only holds lists does not become a block.
+check('a card reports headings and lists in reading order', () => {
+    const card = node('div');
+    const title = node('p');
+    add(title, txt('摘要'));
+    const wrapper = node('div');
+    const first = node('ol');
+    add(first, add(node('li'), txt('甲')), add(node('li'), txt('乙')));
+    const heading = node('h2');
+    add(heading, txt('完成总结'));
+    const second = node('ol');
+    add(second, add(node('li'), txt('丙')), add(node('li'), txt('丁')));
+    add(wrapper, first, heading, second);
+    add(card, title, wrapper);
+
+    const blocks = summaryBlocksOf(card);
+    assertEqual(4, blocks.length, 'title, list, heading, list');
+    assertEqual('text', blocks[0].kind);
+    assertEqual('摘要', blocks[0].text, 'the title is text, not a list');
+    assertEqual('list', blocks[1].kind);
+    assertEqual(2, blocks[1].items.length);
+    assertEqual('text', blocks[2].kind);
+    assertEqual(true, blocks[2].heading, 'an h2 is marked as a heading');
+    assertEqual('list', blocks[3].kind);
+    assertEqual(2, blocks[3].items.length);
 });
 
 console.log('');

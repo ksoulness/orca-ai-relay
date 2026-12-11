@@ -105,6 +105,83 @@ function messageOf(el) {
     return { blocks: blocksOf(el) };
 }
 
+// ---------------------------------------------------------------- summary ----
+//
+// A summary card is not one run of text: it has headings, and it has lists whose
+// numbers are part of what a reader sees. Both live in the markup and both are
+// lost when the card is flattened to its innerText, so a card is reported as an
+// ordered sequence of blocks instead:
+//
+//   { kind: 'text', heading: true, text: '...' }              a title or heading
+//   { kind: 'list', ordered: true, start: 1, items: ['...'],
+//     values: [null], numbered: false }                       a list and its own
+//                                                             ordering semantics
+//
+// `ordered` comes from the element being an `<ol>`, `start` from its `start`
+// attribute, `values` from each `<li value>`, and `numbered` says whether the
+// item text already carries its own index, so a consumer must not add a second
+// one. Nothing is guessed: an element that is neither `<ol>` nor `<ul>` is not a
+// list, and a list with no ordering semantics is reported as unordered.
+
+const HEADING_TAG = /^h[1-6]$/;
+const OWN_INDEX = /^\s*\d+\s*[.)、．:：]\s*/;
+
+function attributeOf(el, name) {
+    try {
+        return (el && typeof el.getAttribute === 'function') ? el.getAttribute(name) : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function integerOrNull(value) {
+    return (typeof value === 'string' && /^-?\d+$/.test(value)) ? parseInt(value, 10) : null;
+}
+
+function textOfNode(el) {
+    const content = messageOf(el);
+    if (content.text !== undefined && content.text !== '') { return content.text; }
+    return (content.blocks || []).join('\n');
+}
+
+// One <ol>/<ul>, as a list block.
+function listBlockOf(listEl) {
+    const tag = String(listEl.tagName || '').toLowerCase();
+    const items = [];
+    const values = [];
+    for (const child of listEl.children) {
+        if (String(child.tagName || '').toLowerCase() !== 'li') { continue; }
+        items.push(String(textOfNode(child) || '').trim());
+        values.push(integerOrNull(attributeOf(child, 'value')));
+    }
+    const start = integerOrNull(attributeOf(listEl, 'start'));
+    return {
+        kind: 'list',
+        ordered: (tag === 'ol'),
+        start: start === null ? 1 : start,
+        items: items,
+        values: values,
+        numbered: items.some(item => OWN_INDEX.test(item)),
+    };
+}
+
+// A summary card's content, in reading order.
+function summaryBlocksOf(root) {
+    const blocks = [];
+    const walk = el => {
+        for (const child of el.children) {
+            const tag = String(child.tagName || '').toLowerCase();
+            if (tag === 'ol' || tag === 'ul') { blocks.push(listBlockOf(child)); continue; }
+            // A wrapper that holds lists is a container, not a paragraph of its own.
+            if (child.querySelector && child.querySelector('ol,ul')) { walk(child); continue; }
+            const text = String(textOfNode(child) || '').trim();
+            if (text !== '') { blocks.push({ kind: 'text', heading: HEADING_TAG.test(tag), text: text }); }
+        }
+    };
+    walk(root);
+    return blocks;
+}
+
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { blocksOf, messageOf };
+    module.exports = { blocksOf, messageOf, listBlockOf, summaryBlocksOf };
 }

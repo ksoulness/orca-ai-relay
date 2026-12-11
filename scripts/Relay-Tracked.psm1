@@ -445,10 +445,12 @@ function ConvertTo-TrackingPageModel {
     if ($answerTurns.Count -ne $answers.Count) { $answerTurns.Clear() }
 
     # Structural summaries the page rendered for a turn, when it renders any.
-    # Each card is `{ turn, title, lists }`, where `turn` is the user turn the
-    # card belongs to and `lists` is the ordered content of every list on the
-    # card's face. A page that never renders one simply returns nothing here,
-    # and a destination that does not use native-summary completion ignores it.
+    # Each card is `{ turn, title, lists, blocks }`: `turn` is the user turn the
+    # card belongs to, `lists` is the ordered content of every list on the card's
+    # face, and `blocks` — when the page can report it — is the card in reading
+    # order, headings included, with each list's own `<ol>`/`<ul>` semantics. A
+    # page that never renders a card returns nothing here, and a destination that
+    # does not use native-summary completion ignores it.
     $summaryCards = New-Object System.Collections.Generic.List[object]
     foreach ($item in @(Get-RelayField $doc 'summaryCards')) {
         if ($null -eq $item) { continue }
@@ -464,10 +466,51 @@ function ConvertTo-TrackingPageModel {
             }
             $lists.Add(@($items.ToArray()))
         }
+        $blocks = New-Object System.Collections.Generic.List[object]
+        foreach ($block in @(Get-RelayField $item 'blocks')) {
+            if ($null -eq $block) { continue }
+            $kind = [string](Get-RelayField $block 'kind')
+            if ($kind -eq 'list') {
+                $items = New-Object System.Collections.Generic.List[string]
+                foreach ($entry in @(Get-RelayField $block 'items')) {
+                    if ($null -eq $entry) { continue }
+                    $items.Add((ConvertTo-TrackingMessageText -Value $entry))
+                }
+                # Per-item values are kept only when the markup really gave them,
+                # so a missing one stays "unknown" instead of becoming an index.
+                $values = New-Object System.Collections.Generic.List[object]
+                foreach ($value in @(Get-RelayField $block 'values')) {
+                    $number = 0
+                    if ($null -ne $value -and [int]::TryParse([string]$value, [ref]$number)) { $values.Add($number) }
+                    else { $values.Add($null) }
+                }
+                if ($values.Count -ne $items.Count) { $values.Clear() }
+                $start = 0
+                if (-not [int]::TryParse([string](Get-RelayField $block 'start'), [ref]$start) -or $start -le 0) { $start = 1 }
+                $blocks.Add([pscustomobject]@{
+                        kind     = 'list'
+                        ordered  = [bool](Get-RelayField $block 'ordered')
+                        start    = $start
+                        numbered = [bool](Get-RelayField $block 'numbered')
+                        items    = @($items.ToArray())
+                        values   = @($values.ToArray())
+                    })
+            }
+            else {
+                $text = ConvertTo-TrackingMessageText -Value $block
+                if ([string]::IsNullOrWhiteSpace($text)) { continue }
+                $blocks.Add([pscustomobject]@{
+                        kind    = 'text'
+                        heading = [bool](Get-RelayField $block 'heading')
+                        text    = $text.Trim()
+                    })
+            }
+        }
         $summaryCards.Add([pscustomobject]@{
                 turn  = $turn
                 title = [string](Get-RelayField $item 'title')
                 lists = @($lists.ToArray())
+                blocks = @($blocks.ToArray())
             })
     }
 
@@ -996,7 +1039,16 @@ function Test-TrackingNativeSummary {
     if ($cards.Count -eq 0) { $result.reason = 'no_summary_card'; return $result }
     if ($cards.Count -gt 1) { $result.reason = 'several_summary_cards'; return $result }
 
-    $lists = @(Get-RelayField $cards[0] 'lists')
+    # What the card actually contains. A page that reports its content as
+    # `blocks` says more — headings and each list's own `<ol>`/`<ul>` semantics —
+    # and its list blocks are what cardinality is validated against. A page that
+    # can only report bare `lists` keeps the older behaviour exactly.
+    $card = $cards[0]
+    $blocks = @(Get-RelayField $card 'blocks')
+    $lists = @(Get-RelayField $card 'lists')
+    if ($blocks.Count -gt 0) {
+        $lists = @(@($blocks) | Where-Object { [string](Get-RelayField $_ 'kind') -eq 'list' } | ForEach-Object { , @(Get-RelayField $_ 'items') })
+    }
     $result.listCounts = @($lists | ForEach-Object { @($_).Count })
     if ($ExpectedLists.Count -eq 0) { $result.reason = 'no_expected_summary_shape'; return $result }
     if ($lists.Count -ne $ExpectedLists.Count) { $result.reason = 'summary_section_count_mismatch'; return $result }
@@ -1022,9 +1074,51 @@ function Test-TrackingNativeSummary {
             if (-not [string]::IsNullOrWhiteSpace($text)) { $parts.Add($text.Trim()) }
         }
     }
-    foreach ($list in $lists) {
-        $lines = @(@($list) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne '' })
-        if ($lines.Count -gt 0) { $parts.Add(($lines -join "`n")) }
+    if ($blocks.Count -gt 0) {
+        # Headings stay, and an ordered list keeps the numbers a reader sees. The
+        # numbers come from the DOM where it gives them (`<ol start>`, `<li value>`)
+        # and from the list's own order otherwise; a list that already numbers its
+        # own items is left alone rather than numbered twice, and an unordered or
+        # unmarked list gets no numbers at all. Nothing is invented.
+        foreach ($block in $blocks) {
+            if ([string](Get-RelayField $block 'kind') -eq 'text') {
+                $text = [string](Get-RelayField $block 'text')
+                if (-not [string]::IsNullOrWhiteSpace($text)) { $parts.Add($text.Trim()) }
+                continue
+            }
+            $items = @(Get-RelayField $block 'items')
+            $values = @(Get-RelayField $block 'values')
+            $ordered = [bool](Get-RelayField $block 'ordered')
+            $numbered = [bool](Get-RelayField $block 'numbered')
+            $start = [int](Get-RelayField $block 'start')
+            if ($start -le 0) { $start = 1 }
+            $lines = New-Object System.Collections.Generic.List[string]
+            # HTML list semantics, not a guessed index: an explicit <li value>
+            # wins, and the next item continues from it; otherwise an ordered list
+            # numbers from its <ol start>. A list whose items already carry their
+            # own numbers, or one that is not ordered at all, gets no numbers.
+            $sequence = ($ordered -and -not $numbered)
+            $next = $start
+            for ($i = 0; $i -lt $items.Count; $i++) {
+                $item = ([string]$items[$i]).Trim()
+                if ($item -eq '') { continue }
+                $index = $null
+                if ($values.Count -eq $items.Count -and $null -ne $values[$i]) { $index = [int]$values[$i] }
+                elseif ($sequence) { $index = $next }
+                if ($null -ne $index) {
+                    $next = $index + 1
+                    $lines.Add(("{0}. {1}" -f $index, $item))
+                }
+                else { $lines.Add($item) }
+            }
+            if ($lines.Count -gt 0) { $parts.Add(($lines -join "`n")) }
+        }
+    }
+    else {
+        foreach ($list in $lists) {
+            $lines = @(@($list) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne '' })
+            if ($lines.Count -gt 0) { $parts.Add(($lines -join "`n")) }
+        }
     }
     $text = ($parts -join "`n`n").Trim()
     $hash = Get-TrackingTextHash $text

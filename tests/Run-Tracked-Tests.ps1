@@ -2005,6 +2005,62 @@ Test-Case 'native tick: a live request still owns its conversation' {
     Assert-Contains $message 'req-synthetic-1'
 }
 
+Test-Case 'native tick: the card keeps its headings and its ordered-list numbers' {
+    # The card a reader sees has a title, an ordered checklist, a heading between
+    # the sections and an ordered summary. Flattening it to bare rows loses the
+    # headings and the numbers, so both are now carried through.
+    $dir = New-TempDir
+    $started = New-NativeStartedRequest -StorePath $dir -ConfigPath (New-NativeSummaryConfigPath -StorePath $dir)
+    $fake = $started.fake
+    $script:Tracked.pages = @(Get-FixtureText 'page-model-summary-card.json')
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'delivered' $tick.state
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $delivered = [System.IO.File]::ReadAllText($record.replies.answerPath)
+    $expected = @(
+        'synthetic opening bubble'
+        'Synthetic summary'
+        "1. checklist item one`n2. checklist item two`n3. checklist item three`n4. checklist item four`n5. checklist item five`n6. checklist item six"
+        'Synthetic section heading'
+        "1. closing item one`n2. closing item two"
+    ) -join "`n`n"
+    Assert-Equal $expected $delivered 'headings kept, both lists numbered, boundaries preserved'
+    Assert-Equal '6,2' (@($record.collect.summaryLists) -join ',') 'cardinality is unchanged by the richer card'
+}
+
+Test-Case 'native tick: numbering follows the markup and is never doubled or invented' {
+    # A list that numbers its own items is left alone; an unordered list gets no
+    # numbers; an <ol start> starts where the markup says; and an explicit
+    # <li value> wins while the next item continues from it.
+    $cases = @(
+        @{ name = 'self-numbered'; ordered = $true; start = 1; numbered = $true; values = @($null, $null); items = @('1. alpha', '2. beta'); expect = "1. alpha`n2. beta" }
+        @{ name = 'unordered'; ordered = $false; start = 1; numbered = $false; values = @($null, $null); items = @('alpha', 'beta'); expect = "alpha`nbeta" }
+        @{ name = 'start offset'; ordered = $true; start = 4; numbered = $false; values = @($null, $null); items = @('alpha', 'beta'); expect = "4. alpha`n5. beta" }
+        @{ name = 'explicit values'; ordered = $true; start = 1; numbered = $false; values = @(7, $null); items = @('alpha', 'beta'); expect = "7. alpha`n8. beta" }
+    )
+    foreach ($case in $cases) {
+        $dir = New-TempDir
+        $started = New-NativeStartedRequest -StorePath $dir -ConfigPath (New-NativeSummaryConfigPath -StorePath $dir -ExpectedLists @(2))
+        $fake = $started.fake
+        $card = [pscustomobject]@{
+            turn   = 1
+            blocks = @([pscustomobject]@{
+                    kind = 'list'; ordered = $case.ordered; start = $case.start
+                    numbered = $case.numbered; values = @($case.values); items = @($case.items)
+                })
+        }
+        $script:Tracked.pages = @(New-PageModel -Turns @($script:NativeOlderTurn, $script:NativeBody) -Answers @('done') -AnswerTurns @(1) `
+                -SummaryCards @($card) -Complete $true)
+        $script:Tracked.pageIndex = 0
+        $tick = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+        Assert-Equal 'delivered' $tick.state $case.name
+        $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+        $delivered = [System.IO.File]::ReadAllText($record.replies.answerPath)
+        Assert-Equal ("done`n`n" + $case.expect) $delivered $case.name
+    }
+}
+
 Write-Host ''
 Write-Host ("passed {0}, failed {1}" -f $script:Passed, $script:Failed)
 if ($script:Failed -gt 0) {
