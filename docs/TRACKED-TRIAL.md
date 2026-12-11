@@ -705,6 +705,7 @@ Configuration is opt-in per destination, and it is refused rather than guessed:
 | `classifier` | a shipped classifier; this repository ships `agy-quota-card`, and any other name is refused (`RLY403`) |
 | `answerSelector` | **required**: the CSS selector of one assistant answer bubble on that page. The classifier reads only the newest match; without a selector it refuses to run rather than scan the conversation |
 | `bannerSelector` | optional: a page-level banner, consulted **only** after a card matched inside our own answer, and only to fill in a model or a reset the card left out — its absolute reset is preferred over the card's frozen countdown, and its accessible names are where a live page puts its actual model |
+| `modelSelector` | optional: the page's own model control, for a page that keeps it outside the answer *and* outside the banner. Without it, a single page-wide control whose accessible name names the current model is used; more than one, or none, means the model is reported as unknown |
 | `action` | `report` (default) or `send_rejected` |
 
 `report` records what the page said, replaces the waiting reason with
@@ -735,12 +736,22 @@ real clock time next to a reset label, that wins: `resetAt` with
 unrelated timestamp on the page — an error time, say — is never taken for a
 reset; the label has to be there.
 
+A live page worded its absolute stamp as *"It will refresh on 2026/12/11
+22:30:00"*, so the labels that count include refresh/刷新 as well as reset, and a
+seconds field is kept when the page states one.
+
 **The model comes from the accessible name when the page has one.** A live page
 carried its actual model in a button's accessible name
 (`Select model, current: …`) rather than in the card's text, so the classifier
 prefers an `aria-label` naming a model and only then a labelled `Model:` field.
 If neither is there, the model is reported as unknown — never guessed — and
 nothing here ever changes which model the page is using.
+
+That control may sit outside both the answer and the banner, so `observe.quota`
+accepts a `modelSelector` for it; without one, the classifier will use a single
+page-wide control whose accessible name names the current model, and report
+unknown when there is not exactly one, because a duplicated or historical control
+could name a model that is no longer in effect.
 
 **A preflight is an observation, not a forecast.** The preflight's warning used
 to read "a request started now would be closed as quota_blocked", which a card
@@ -868,6 +879,35 @@ Both were measured on a real request, read-only, after one confirmed send:
 `-Mode preflight` prints both: `page now says: complete=… streaming=…
 pendingTurn=… stopControls=…`, and a pending turn on an answered page is now a
 reading an operator can act on instead of a confident, wrong "complete".
+
+The measured control is exactly `button[aria-label="停止回答"]`, with no
+`data-testid`, so it is now a tier-1 selector as well as a stop word: the selector
+answers the common case quickly, and the word list is what keeps a *differently*
+localized build from looking idle.
+
+### A list marker is content
+
+One handback came back with all three item texts intact and none of the visible
+list markers, the way an earlier summary card had. The page's own DOM explained
+it: one `<ol>` with three `<li>`, `list-style-type: none`, an empty `::marker`,
+and every `<li>` carrying `content: counter(list-item) "."` in `::before` — the
+numbers exist on screen and nowhere in the text.
+
+So an answer that contains a list is reported as lines with the marker already
+written, and only when the page's own semantics support it:
+
+- an ordered list renders `1.`, `2.`, `3.` from `<ol start>` and `<li value>`, and
+  a `list-style-type` of `none` counts as numbered, because a counter in
+  `::before` is exactly a rendered number;
+- an unordered list is never numbered (a bullet carries no text to copy, and
+  inventing one would be worse than leaving it), and neither is an ordered list
+  whose style is `lower-alpha`, roman or any other scheme whose marker cannot be
+  reproduced faithfully;
+- an item that already begins with its own index is never given a second one.
+
+Nothing else changes: the module still joins reported blocks one newline each, so
+no line break and no marker is invented, and a plain paragraph answer is reported
+exactly as before.
 
 ### `-Mode preflight`: read-only, and before any request exists
 
@@ -1114,7 +1154,7 @@ that produced it.)*
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-138 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
+139 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
 block-to-line reconstruction, the native-summary completion path, the
 bare-selector composer, the store lock, the tick heartbeat and its three stall
 verdicts, the single-attempt send verdicts, a 40k-character three-bubble handback,

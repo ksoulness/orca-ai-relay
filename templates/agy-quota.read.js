@@ -47,6 +47,7 @@
 
     const ANSWER_SELECTOR = '__ANSWER_SELECTOR__';
     const BANNER_SELECTOR = '__BANNER_SELECTOR__';
+    const MODEL_SELECTOR = '__MODEL_SELECTOR__';
 
     const MAX_CARD_CHARS = 400;
     const MAX_FIELD_CHARS = 48;
@@ -148,10 +149,14 @@
 
     // An absolute reset, which requires a clock time and, where the page gives
     // one, a date. Anything vaguer is not a timestamp and is not reported as one.
+    // A live page worded its absolute reset as "It will refresh on 2026/12/11
+    // 22:30:00", so the label set covers refresh/refresh-on as well as reset, and
+    // a seconds field is kept when the page states one.
+    const RESET_LABEL = 'resets?|resetting|reset\\s+time|refresh(?:es|ed)?|重置|恢复|刷新';
     const absoluteResetOf = text => {
         const patterns = [
-            /(?:resets?|resetting|重置|恢复)\D{0,16}((?:\d{4}[-/.])?\d{1,2}[-/.]\d{1,2}\D{0,12}\d{1,2}[:：]\d{2}(?:\s*[AaPp][Mm])?)/i,
-            /(?:resets?\s+(?:at|on)|reset\s+time|重置(?:时间|于)?)\D{0,12}(\d{1,2}[:：]\d{2}(?:\s*[AaPp][Mm])?)/i
+            new RegExp('(?:' + RESET_LABEL + ')\\D{0,20}?((?:\\d{4}[-/.])?\\d{1,2}[-/.]\\d{1,2}\\D{0,12}\\d{1,2}[:：]\\d{2}(?:[:：]\\d{2})?(?:\\s*[AaPp][Mm])?)', 'i'),
+            new RegExp('(?:' + RESET_LABEL + ')\\D{0,16}?(\\d{1,2}[:：]\\d{2}(?:[:：]\\d{2})?(?:\\s*[AaPp][Mm])?)', 'i')
         ];
         for (const pattern of patterns) {
             const match = text.match(pattern);
@@ -188,6 +193,24 @@
         return '';
     };
 
+    // The page's own model control may sit outside both the answer and the
+    // banner; a live page put it there, with an accessible name beginning
+    // "Select model, current: ...". Only a *single* such element is trusted, so
+    // that an older or duplicated control cannot supply a stale model.
+    const modelFromPage = () => {
+        const scoped = usable(MODEL_SELECTOR) ? document.querySelectorAll(MODEL_SELECTOR) : null;
+        if (scoped) {
+            const value = modelFromAriaLabel(scoped.length > 0 ? scoped[scoped.length - 1] : null);
+            if (value !== '') { return value; }
+        }
+        let candidates = [];
+        try { candidates = Array.from(document.querySelectorAll('[aria-label]')); }
+        catch (e) { return ''; }
+        const matches = candidates.filter(node => /model|模型/i.test(String(node.getAttribute('aria-label') || '')) && /current|当前/i.test(String(node.getAttribute('aria-label') || '')));
+        if (matches.length !== 1) { return ''; }
+        return modelFromAriaLabel(matches[0]);
+    };
+
     out.model = modelFromAriaLabel(answerEl) || labelled(card.text, 'model');
     out.resetIn = relativeResetOf(card.text);
     out.resetAt = absoluteResetOf(card.text);
@@ -211,6 +234,7 @@
         }
         if (out.model === '') { out.model = modelFromAriaLabel(bannerEl) || labelled(bannerText, 'model'); }
     }
+    if (out.model === '') { out.model = modelFromPage(); }
 
     out.resetBasis = out.resetAt !== '' ? 'absolute' : (out.resetIn !== '' ? 'relative' : '');
 

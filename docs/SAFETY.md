@@ -33,6 +33,7 @@ names rather than something the relay is free to choose.
 | 22 | A frozen countdown is never presented as the time left | the card's relative window is recorded as `resetIn` with `resetBasis = relative` and printed and handed back as wording from the error time; only an absolute stamp taken from a reset label (`resetAt`) is presented as a time, and an unrelated timestamp is never read as one |
 | 23 | One turn's completion never stands in for another's | a page read may report `pendingTurn`; when it does, an older answer's own state or action bar produces no completion, and the module refuses it (`page_reports_pending_turn`) even if a later read disagrees about its signal |
 | 24 | Generation is detected by what the page shows, not by one wording | a stop control counts only when it is visible and enabled and either matches a tier selector or carries a stop word in either language; a localized label with no `aria-label` is what a real page showed |
+| 25 | A list marker is content, and none is invented | an answer containing a list is reported with the marker the page renders, numbers taken only from `<ol start>`/`<li value>` and never for an unordered or non-decimal list, and never doubled onto an item that already carries its own index |
 
 ## What the bot must never do
 

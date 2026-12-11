@@ -91,14 +91,15 @@ function makeDocument(roots) {
 
 // The module substitutes the two tokens with JSON string literals; do the same,
 // so the substitution contract itself is exercised.
-function expression(answerSelector, bannerSelector) {
+function expression(answerSelector, bannerSelector, modelSelector) {
     return CLASSIFIER_SOURCE
         .replace("'__ANSWER_SELECTOR__'", JSON.stringify(answerSelector === undefined ? '__ANSWER_SELECTOR__' : answerSelector))
-        .replace("'__BANNER_SELECTOR__'", JSON.stringify(bannerSelector === undefined ? '' : bannerSelector));
+        .replace("'__BANNER_SELECTOR__'", JSON.stringify(bannerSelector === undefined ? '' : bannerSelector))
+        .replace("'__MODEL_SELECTOR__'", JSON.stringify(modelSelector === undefined ? '' : modelSelector));
 }
 
-function readQuota(documentLike, answerSelector, bannerSelector) {
-    const run = new Function('document', 'return (' + expression(answerSelector, bannerSelector) + ');');
+function readQuota(documentLike, answerSelector, bannerSelector, modelSelector) {
+    const run = new Function('document', 'return (' + expression(answerSelector, bannerSelector, modelSelector) + ');');
     return JSON.parse(run(documentLike));
 }
 
@@ -294,6 +295,32 @@ check('model: an accessible name carrying an address is dropped, and unknown sta
     const doc = makeDocument([answerTurn({ cardText: CARD_TEXT_NO_MODEL }), bannerEl]);
     const quota = readQuota(doc, '.answer', '.banner');
     assertEqual('', quota.model, 'dropped rather than reported');
+});
+
+check('reset: the live wording "It will refresh on ..." is an absolute stamp, seconds kept', () => {
+    // Measured live: the banner said exactly this shape rather than "resets at".
+    const doc = makeDocument([answerTurn({ cardText: CARD_TEXT_NO_MODEL }), banner('Limit reached. It will refresh on 2026/12/11 22:30:00')]);
+    const quota = readQuota(doc, '.answer', '.banner');
+    assertEqual('2026/12/11 22:30:00', quota.resetAt, 'date, time and seconds');
+    assertEqual('absolute', quota.resetBasis, 'basis');
+});
+
+check('model: the page-level model control is used when it is the only one', () => {
+    // Measured live: the control sits outside both the answer and the banner.
+    const control = element('button', { innerText: 'synthetic-model-three' }, { 'aria-label': 'Select model, current: synthetic-model-three' });
+    const doc = makeDocument([answerTurn({ cardText: CARD_TEXT_NO_MODEL }), control]);
+    const quota = readQuota(doc, '.answer', '');
+    assertEqual('synthetic-model-three', quota.model, 'from the single page-level control');
+});
+
+check('model: two page-level model controls are never trusted', () => {
+    // A duplicated or historical control could report a model that is no longer
+    // in effect, so more than one means unknown.
+    const first = element('button', { innerText: 'a' }, { 'aria-label': 'Select model, current: synthetic-model-one' });
+    const second = element('button', { innerText: 'b' }, { 'aria-label': 'Select model, current: synthetic-model-two' });
+    const doc = makeDocument([answerTurn({ cardText: CARD_TEXT_NO_MODEL }), first, second]);
+    const quota = readQuota(doc, '.answer', '');
+    assertEqual('', quota.model, 'unknown rather than a guess');
 });
 
 check('hygiene: the classifier reads the DOM only', () => {

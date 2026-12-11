@@ -57,7 +57,11 @@
         ],
         stop: [
             { id: 'gemini.stop.aria_zh', tier: 1, css: 'button[aria-label="停止"]' },
+            // Measured live: the localized control is exactly this, with no
+            // data-testid at all.
+            { id: 'gemini.stop.aria_zh_answer', tier: 1, css: 'button[aria-label="停止回答"]' },
             { id: 'gemini.stop.aria_en', tier: 1, css: 'button[aria-label="Stop"]' },
+            { id: 'gemini.stop.aria_zh_any', tier: 2, css: 'button[aria-label*="停止"]' },
             { id: 'gemini.stop.class', tier: 2, css: 'button.stop-button' }
         ],
         send: [
@@ -205,6 +209,81 @@
     // The final answer for one assistant turn, never the reasoning block beside
     // it: a reasoning container can reuse the very class the answer uses, so it
     // is subtracted by containment instead of by wording.
+    // ------------------------------------------------------- lists ----------
+    // A list marker is visible text, so an answer that contains a list is
+    // reported as lines in which the marker is already written, and never as a
+    // flattened paragraph with the numbers missing. What is reproduced is only a
+    // numbering the page actually shows: a decimal or counter-driven ordered list
+    // renders 1., 2., 3.; a lettered or roman one does not, and an unordered list
+    // renders bullets that carry no text to copy, so neither is numbered. An item
+    // that already begins with its own index is never given a second one.
+    const OWN_INDEX = /^\s*\d+\s*[.)、．:：]\s*/;
+    const DECIMAL_LIST_STYLE = /^(decimal|decimal-leading-zero)$/;
+
+    const attrOf = (el, name) => {
+        try { return (el && typeof el.getAttribute === 'function') ? el.getAttribute(name) : null; }
+        catch (e) { return null; }
+    };
+    const intOf = value => {
+        const parsed = parseInt(String(value === null || value === undefined ? '' : value), 10);
+        return isNaN(parsed) ? null : parsed;
+    };
+
+    const numbersItsItems = listEl => {
+        if (!/^ol$/i.test(String(listEl.tagName || ''))) { return false; }
+        const style = styleOf(listEl, 'listStyleType');
+        // `none` is not "no numbering": a live page numbered this list with a CSS
+        // counter in `::before`, which is exactly a number on screen.
+        if (style !== '' && style !== 'none' && !DECIMAL_LIST_STYLE.test(style)) { return false; }
+        return true;
+    };
+
+    const listLinesOf = listEl => {
+        const lines = [];
+        const numbered = numbersItsItems(listEl);
+        let counter = intOf(attrOf(listEl, 'start'));
+        if (counter === null || counter < 0) { counter = 1; }
+        let children = [];
+        try { children = Array.from(listEl.children); }
+        catch (e) { children = []; }
+        for (const child of children) {
+            if (!/^li$/i.test(String(child.tagName || ''))) { continue; }
+            const explicit = intOf(attrOf(child, 'value'));
+            if (explicit !== null && explicit > 0) { counter = explicit; }
+            const parts = pieceText(messageOf(child)).split('\n').map(line => line.trim()).filter(line => line !== '');
+            if (parts.length === 0) { counter++; continue; }
+            const carriesItsOwn = OWN_INDEX.test(parts[0]);
+            if (numbered && !carriesItsOwn) { lines.push(counter + '. ' + parts[0]); }
+            else { lines.push(parts[0]); }
+            for (const extra of parts.slice(1)) { lines.push(extra); }
+            counter++;
+        }
+        return lines;
+    };
+
+    const answerBlocksOf = root => {
+        const lines = [];
+        const walk = el => {
+            let children = [];
+            try { children = Array.from(el.children); }
+            catch (e) { children = []; }
+            for (const child of children) {
+                const tag = String(child.tagName || '').toLowerCase();
+                if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template') { continue; }
+                if (tag === 'ol' || tag === 'ul') {
+                    for (const line of listLinesOf(child)) { lines.push(line); }
+                    continue;
+                }
+                if (within(child, 'ol, ul').length > 0) { walk(child); continue; }
+                for (const line of pieceText(messageOf(child)).split('\n')) {
+                    if (line.trim() !== '') { lines.push(line.trim()); }
+                }
+            }
+        };
+        walk(root);
+        return lines;
+    };
+
     const contentFor = turnEl => {
         const reasoning = [];
         for (const entry of TIERS.reasoning) { reasoning.push(...within(turnEl, entry.css)); }
@@ -223,6 +302,14 @@
             // reported as an answer we could not read, never as the reasoning.
             if (content.reasoning.length > 0) { return { text: '' }; }
             return messageOf(turnEl);
+        }
+        // A list is not decoration: its markers are part of what a reader sees,
+        // and flattening the answer to text drops them. Measured live, this page
+        // renders an ordered list with `list-style-type: none` whose numbering
+        // comes from a CSS counter in `::before`, so the numbers exist on screen
+        // even though no list marker text can be read anywhere.
+        if (nodes.some(node => within(node, 'ol, ul').length > 0) || nodes.some(node => /^(ol|ul)$/i.test(String(node.tagName || '')))) {
+            return { blocks: answerBlocksOf(nodes[0]) };
         }
         if (nodes.length === 1) { return messageOf(nodes[0]); }
         return { text: nodes.map(node => pieceText(messageOf(node))).filter(text => text !== '').join('\n\n') };

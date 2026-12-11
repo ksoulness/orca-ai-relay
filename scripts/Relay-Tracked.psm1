@@ -1024,7 +1024,12 @@ function Get-TrackingQuotaClassifier {
     param(
         [Parameter(Mandatory)][string]$Name,
         [string]$AnswerSelector,
-        [string]$BannerSelector
+        [string]$BannerSelector,
+        # Optional: the page's own model control, when it does not live inside the
+        # answer or the banner. Without it the classifier will still use a single
+        # page-wide control whose accessible name names the current model, and
+        # report unknown when there is not exactly one.
+        [string]$ModelSelector
     )
     $shipped = @(Get-TrackingQuotaClassifierNames)
     if ($shipped -notcontains $Name) {
@@ -1041,14 +1046,16 @@ function Get-TrackingQuotaClassifier {
     $source = [System.IO.File]::ReadAllText($path)
     $answerToken = "'__ANSWER_SELECTOR__'"
     $bannerToken = "'__BANNER_SELECTOR__'"
-    if (-not $source.Contains($answerToken) -or -not $source.Contains($bannerToken)) {
+    $modelToken = "'__MODEL_SELECTOR__'"
+    if (-not $source.Contains($answerToken) -or -not $source.Contains($bannerToken) -or -not $source.Contains($modelToken)) {
         throw (New-RelayFailure 'RLY403' ("the shipped classifier '{0}' lost one of its substitution tokens; the file in this repository is not the one this build expects" -f $Name))
     }
     # A JSON string literal is a valid JavaScript string literal, so a selector
     # containing a quote or a backslash survives the substitution unchanged.
     $answerLiteral = ConvertTo-Json -InputObject ([string]$AnswerSelector) -Compress
     $bannerLiteral = ConvertTo-Json -InputObject ([string]$BannerSelector) -Compress
-    $expression = $source.Replace($answerToken, $answerLiteral).Replace($bannerToken, $bannerLiteral)
+    $modelLiteral = ConvertTo-Json -InputObject ([string]$ModelSelector) -Compress
+    $expression = $source.Replace($answerToken, $answerLiteral).Replace($bannerToken, $bannerLiteral).Replace($modelToken, $modelLiteral)
     return [pscustomobject]@{
         name           = $Name
         expressionPath = $path
@@ -1127,7 +1134,8 @@ function Read-TrackingQuotaSignal {
     )
     $classifier = Get-TrackingQuotaClassifier -Name ([string](Get-RelayField $QuotaConfig 'classifier')) `
         -AnswerSelector ([string](Get-RelayField $QuotaConfig 'answerSelector')) `
-        -BannerSelector ([string](Get-RelayField $QuotaConfig 'bannerSelector'))
+        -BannerSelector ([string](Get-RelayField $QuotaConfig 'bannerSelector')) `
+        -ModelSelector ([string](Get-RelayField $QuotaConfig 'modelSelector'))
     $raw = Invoke-RelayOrca -Orca $Orca -Argv @('eval', '--page', $PageId, '--expression', $classifier.readExpression, '--json')
     $result = ConvertFrom-RelayEnvelope -Json $raw -What 'orca eval (quota classifier)'
     return (ConvertTo-TrackingQuotaSignal -Value (Get-RelayField $result 'result') -What 'the quota classifier')
@@ -1365,7 +1373,7 @@ function Get-TrackingConfig {
         $quotaNode = Get-RelayField $observe 'quota'
         $quota = $null
         if ($null -ne $quotaNode) {
-            Assert-RelayAllowedKeys -Object $quotaNode -Allowed @('classifier', 'action', 'answerSelector', 'bannerSelector') -Where "observe.quota of '$name'"
+            Assert-RelayAllowedKeys -Object $quotaNode -Allowed @('classifier', 'action', 'answerSelector', 'bannerSelector', 'modelSelector') -Where "observe.quota of '$name'"
             $quotaClassifier = [string](Get-RelayField $quotaNode 'classifier')
             $quotaAction = [string](Get-RelayField $quotaNode 'action')
             if ([string]::IsNullOrWhiteSpace($quotaAction)) { $quotaAction = 'report' }
@@ -1377,15 +1385,17 @@ function Get-TrackingConfig {
             }
             $quotaAnswerSelector = [string](Get-RelayField $quotaNode 'answerSelector')
             $quotaBannerSelector = [string](Get-RelayField $quotaNode 'bannerSelector')
+            $quotaModelSelector = [string](Get-RelayField $quotaNode 'modelSelector')
             # Loading it here validates the name, the selector and the shipped
             # file before a request exists, so a bad quota block cannot be
             # discovered halfway through a live question.
-            [void](Get-TrackingQuotaClassifier -Name $quotaClassifier -AnswerSelector $quotaAnswerSelector -BannerSelector $quotaBannerSelector)
+            [void](Get-TrackingQuotaClassifier -Name $quotaClassifier -AnswerSelector $quotaAnswerSelector -BannerSelector $quotaBannerSelector -ModelSelector $quotaModelSelector)
             $quota = [pscustomobject]@{
                 classifier     = $quotaClassifier
                 action         = $quotaAction
                 answerSelector = $quotaAnswerSelector
                 bannerSelector = $quotaBannerSelector
+                modelSelector  = $quotaModelSelector
             }
         }
 

@@ -2686,6 +2686,27 @@ Test-Case 'preflight: the pending turn and the stop controls it actually shows a
     Assert-Equal 0 (Get-TrackedCalls 'fill ').Count
 }
 
+Test-Case 'lists: the markers the page renders survive into the handback' {
+    # The adapter reports an answer that contains a list as blocks with the visible
+    # marker already written, so the handback keeps 1., 2., 3. instead of three
+    # bare lines. The module joins blocks as line by line; nothing renumbers.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $answer = [ordered]@{
+        blocks = @('three things worth keeping:', '1. alpha', '2. beta', '3. gamma', $script:FixedMarker)
+    }
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @($answer) -AnswerTurns @(0) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'delivered' $tick.state
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $delivered = [System.IO.File]::ReadAllText($record.replies.answerPath)
+    Assert-Equal ("three things worth keeping:`n1. alpha`n2. beta`n3. gamma") $delivered 'the markers are in the handback'
+    Assert-False ($delivered.Contains($script:FixedMarker)) 'and the marker is still stripped'
+}
 Test-Case 'adapter: the shipped expression is self-contained, public and intercepts nothing' {
     $path = Join-Path $repoRoot 'templates/gemini-dom.read.js'
     Assert-True (Test-Path -LiteralPath $path) 'the adapter ships'

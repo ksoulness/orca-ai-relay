@@ -490,10 +490,10 @@ How it was verified, on this machine, PowerShell 7.7.1:
 
 | check | result |
 | --- | --- |
-| `pwsh -NoProfile -File tests/Run-Tracked-Tests.ps1` | 138 passed, 0 failed (was 111 before this pass; the new cases are the heartbeat, the three stall reasons, the once-per-episode report, the send verdicts, the 40k-character three-bubble handback, the adapter config shape, the preflight's read-only guarantees, its empty-page refusal, the adapter's hygiene checks, and twelve limit-card cases including the once-only notice with its held cleanup and safe-timeout release, plus the observed-not-forecast warning, the absolute-over-relative reset, the page-reported pending turn and the localized stop control) |
+| `pwsh -NoProfile -File tests/Run-Tracked-Tests.ps1` | 139 passed, 0 failed (was 111 before this pass; the new cases are the heartbeat, the three stall reasons, the once-per-episode report, the send verdicts, the 40k-character three-bubble handback, the adapter config shape, the preflight's read-only guarantees, its empty-page refusal, the adapter's hygiene checks, and twelve limit-card cases including the once-only notice with its held cleanup and safe-timeout release, plus the observed-not-forecast warning, the absolute-over-relative reset, the page-reported pending turn and the localized stop control) |
 | `pwsh -NoProfile -File tests/Run-Tests.ps1` | 58 passed, 0 failed (the raw path is untouched) |
-| `node tests/gemini-dom.test.js` | 22 passed, 0 failed (turns/answers pairing, reasoning exclusion, the completion signal's three states, off-screen line rebuilding, tier degradation, the send hint, a localized stop button found by its own words, a disabled or hidden one ignored, a pending newest turn never completed from an older answer, and that the adapter reads no cookie, storage, websocket or internal API) |
-| `node tests/agy-quota.test.js` | 18 passed, 0 failed (a card in the newest answer; an older card invisible; an old card beside the current one, where only the current facts come back; prose that mentions a limit; a card without the error label; the right words with no card role; an answer-length blob; no answer container; an unsubstituted selector; banner corroboration only after a match; a frozen countdown labelled `relative`; an absolute banner stamp winning over it; a date-and-time stamp; an unrelated timestamp refused as a reset; the model read from the page's accessible name; an address-shaped accessible name dropped; no card text returned; DOM-only hygiene) |
+| `node tests/gemini-dom.test.js` | 28 passed, 0 failed (turns/answers pairing, reasoning exclusion, the completion signal's three states, off-screen line rebuilding, tier degradation, the send hint, a localized stop button found by its own words, a disabled or hidden one ignored, a pending newest turn never completed from an older answer, an ordered list numbered as the page renders it with CSS counters, an unordered list never numbered, no doubling on a self-numbered item, `<ol start>`/`<li value>` honoured, a lettered list left alone, and that the adapter reads no cookie, storage, websocket or internal API) |
+| `node tests/agy-quota.test.js` | 21 passed, 0 failed (a card in the newest answer; an older card invisible; an old card beside the current one, where only the current facts come back; prose that mentions a limit; a card without the error label; the right words with no card role; an answer-length blob; no answer container; an unsubstituted selector; banner corroboration only after a match; a frozen countdown labelled `relative`; an absolute banner stamp winning over it; a date-and-time stamp; an unrelated timestamp refused as a reset; the model read from the page's accessible name; an address-shaped accessible name dropped; a reset worded as "refresh on" with seconds; a single page-level model control used and two of them refused; no card text returned; DOM-only hygiene) |
 | `node tests/gemini-dom.test.js` equivalence case | the adapter's line-boundary rule returns exactly what `templates/page-text.js` returns on the same stand-in DOM, so the duplicated rule cannot drift unnoticed |
 | preflight guard | the fake-invoker preflight issues no `fill`, `keypress`, `click`, `automations` or reply call, and creates no `state.json` |
 | stall guard | a 5-tick silent run leaves the record `sent`, delivers nothing and logs exactly one `tick_stalled` event |
@@ -583,6 +583,37 @@ button, disabled and hidden variants, a pending newest turn, and a pending turn
 that becomes answered) and two module cases (the `page_reports_pending_turn`
 refusal, and the preflight reporting both facts). The live re-read that would
 confirm them on that page is the operator's, not this pass's.
+
+## The first complete live tracked run, and what it exposed
+
+One real request then ran end to end on the Gemini destination, from the
+originating Home chat: a single send, seven scheduled polls while the answer was
+still being written, and the eighth - a natural scheduled run, not a manual read -
+handed back a complete three-item answer exactly once, with the completion marker
+stripped, the record delivered, and the temporary automation gone afterwards. Send
+to receipt was a little over seven minutes, which only says that a one-minute
+schedule on a slow page waits rather than fails.
+
+Two gaps came out of the same run, and both are now rules with offline cases
+behind them:
+
+- the handback kept all three item texts and none of the visible list markers,
+  because the page numbers an ordered list with a CSS counter in `::before` and an
+  empty `::marker`. An answer containing a list is now reported with its markers
+  written, under narrow rules: ordered only, decimal or counter-driven, numbers
+  taken from `<ol start>` and `<li value>`, never doubled onto an item that
+  already carries its own index, and unordered lists never numbered;
+- the stop control was `button[aria-label="停止回答"]` with no `data-testid`, which
+  a selector-only slot could not see, so the page looked idle mid-answer. The stop
+  word list plus that tier now covers it, and `pendingTurn` keeps an older
+  finished answer from standing in for the current turn.
+
+A live limit-card preflight on the other destination reported the same two
+remaining unknowns - `model` empty and `resetBasis` relative - because that page
+words its absolute stamp as "It will refresh on ..." and keeps its model control
+outside both the answer and the banner. Both forms are now read, and the readings
+that could not be tied to them are still labelled as observations rather than
+promoted into claims.
 
 ## Provenance
 

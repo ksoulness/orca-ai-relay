@@ -93,6 +93,7 @@ function element(tag, options = {}, attributes = {}) {
         _display: options.display || 'block',
         _whiteSpace: options.whiteSpace || 'normal',
         _visibility: options.visibility || 'visible',
+        _listStyleType: options.listStyleType === undefined ? '' : options.listStyleType,
         classList: {
             contains(name) { return el.classes.indexOf(name) >= 0; },
             add(name) { if (el.classes.indexOf(name) < 0) { el.classes.push(name); } },
@@ -145,6 +146,7 @@ global.getComputedStyle = el => ({
     display: el && el._display ? el._display : 'block',
     whiteSpace: el && el._whiteSpace ? el._whiteSpace : 'normal',
     visibility: el && el._visibility ? el._visibility : 'visible',
+    listStyleType: el && el._listStyleType ? el._listStyleType : '',
 });
 
 // The adapter is one expression; give it the two globals a page gives it.
@@ -382,26 +384,94 @@ check('lines: an off-screen message is rebuilt from its own block boundaries', (
 
     const model = readPage(doc);
     assertEqual(undefined, model.answers[0].text, 'no rendered text is claimed');
-    assertEqual(['intro paragraph', 'one', 'two'], model.answers[0].blocks, 'blocks');
+    // The list keeps the numbering the page actually shows.
+    assertEqual(['intro paragraph', '1. one', '2. two'], model.answers[0].blocks, 'blocks');
 });
 
 check('lines: the boundary rule matches templates/page-text.js on the same DOM', () => {
-    const list = element('ol');
-    append(list, element('li', { innerText: 'alpha' }), element('li', { innerText: 'beta' }));
-    const root = element('div');
-    append(root,
-        element('p', { innerText: 'first paragraph' }),
-        element('br'),
-        element('span', { innerText: 'second   line' }),
-        list);
-    const adapter = readPage(makeDocument([(() => {
-        const turn = element('model-response');
-        append(turn, (() => { const content = element('message-content'); append(content, ...root.children); return content; })());
-        return turn;
-    })()]));
-    assertEqual(pageText.blocksOf(root), adapter.answers[0].blocks, 'same lines as the published helper');
+    // No list here on purpose: this case is about the duplicated line-boundary
+    // rule, so it must produce exactly what the published helper produces.
+    const content = element('message-content');
+    const paragraph = element('p');
+    append(paragraph, { nodeType: 3, nodeValue: 'first paragraph', parentElement: paragraph });
+    const span = element('span');
+    append(span, { nodeType: 3, nodeValue: 'second   line', parentElement: span });
+    append(content, paragraph, element('br'), span);
+    const turn = element('model-response');
+    append(turn, content);
+
+    const adapter = readPage(makeDocument([turn]));
+    assertEqual(pageText.blocksOf(content), adapter.answers[0].blocks, 'same lines as the published helper');
 });
 
+// A list marker is visible text. These cases pin the rule measured live: an
+// ordered list whose numbering comes from a CSS counter still renders 1., 2., 3.
+
+function listAnswer(listEl) {
+    const content = element('message-content');
+    append(content, listEl);
+    const turn = element('model-response');
+    append(turn, content);
+    return readPage(makeDocument([turn])).answers[0];
+}
+
+function listOf(tag, items, options = {}, attributes = {}) {
+    const list = element(tag, options, attributes);
+    for (const item of items) {
+        const li = element('li', {}, item.attributes || {});
+        append(li, { nodeType: 3, nodeValue: item.text, parentElement: li });
+        append(list, li);
+    }
+    return list;
+}
+
+check('lists: an ordered list keeps the numbers the page renders with CSS counters', () => {
+    // Measured live: list-style-type none, empty ::marker, numbers from
+    // counter(list-item) in ::before.
+    const answer = listAnswer(listOf('ol', [{ text: 'alpha' }, { text: 'beta' }, { text: 'gamma' }], { listStyleType: 'none' }));
+    assertEqual(['1. alpha', '2. beta', '3. gamma'], answer.blocks, 'numbered as rendered');
+});
+
+check('lists: an unordered list is never numbered', () => {
+    const answer = listAnswer(listOf('ul', [{ text: 'alpha' }, { text: 'beta' }]));
+    assertEqual(['alpha', 'beta'], answer.blocks, 'bullets carry no text to copy, and none is invented');
+});
+
+check('lists: an item that already carries its own index is not numbered twice', () => {
+    const answer = listAnswer(listOf('ol', [{ text: '1. alpha' }, { text: '2. beta' }]));
+    assertEqual(['1. alpha', '2. beta'], answer.blocks, 'no doubling');
+});
+
+check('lists: an <ol start> and an <li value> are honoured', () => {
+    const started = listAnswer(listOf('ol', [{ text: 'alpha' }, { text: 'beta' }], {}, { start: '4' }));
+    assertEqual(['4. alpha', '5. beta'], started.blocks, 'start attribute');
+    const valued = listAnswer((() => {
+        const list = element('ol');
+        const first = element('li', {}, { value: '7' });
+        append(first, { nodeType: 3, nodeValue: 'alpha', parentElement: first });
+        const second = element('li');
+        append(second, { nodeType: 3, nodeValue: 'beta', parentElement: second });
+        append(list, first, second);
+        return list;
+    })());
+    assertEqual(['7. alpha', '8. beta'], valued.blocks, 'explicit item value');
+});
+
+check('lists: a lettered ordered list is left alone rather than given decimals', () => {
+    const answer = listAnswer(listOf('ol', [{ text: 'alpha' }, { text: 'beta' }], { listStyleType: 'lower-alpha' }));
+    assertEqual(['alpha', 'beta'], answer.blocks, 'its own letters are not reproducible, so nothing is invented');
+});
+
+check('lists: text around a list keeps its order', () => {
+    const content = element('message-content');
+    const intro = element('p');
+    append(intro, { nodeType: 3, nodeValue: 'here are the items:', parentElement: intro });
+    append(content, intro, listOf('ol', [{ text: 'alpha' }, { text: 'beta' }]));
+    const turn = element('model-response');
+    append(turn, content);
+    const answer = readPage(makeDocument([turn])).answers[0];
+    assertEqual(['here are the items:', '1. alpha', '2. beta'], answer.blocks, 'reading order');
+});
 check('tiers: a degraded selector is reported, so DOM drift is visible', () => {
     const query = element('div', { classes: ['query-text'], innerText: 'question' });
     const response = element('div', { classes: ['response-container'], innerText: 'answer' });
