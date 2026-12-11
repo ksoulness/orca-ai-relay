@@ -482,7 +482,10 @@ function Get-TrackingConfig {
         markerPrefix marker word, default RELAY
         instruction  the appended line; must contain {marker}
         tickCommand  command the automation precheck and prompt use; defaults
-                     to this repository's tick, and may use {id} {config} {script}
+                     to this repository's tick, and may use {id} {config}
+                     {script} {store}. It must call the entry point's real
+                     parameters: `-Mode precheck` and `-Mode tick`, never a
+                     made-up `-Precheck` or `-Tick` flag.
         runsIn       where the tick runs, default `new`: a fresh conversation,
                      so a tick never writes into a chat the operator is using
         resultsTo    where a tick's own result goes, default `none`: silent.
@@ -754,9 +757,67 @@ function New-TrackingDeliveryPlan {
     }
 }
 
+function Format-TrackedCommandArg {
+    <#
+      One argument of a command line that a shell will parse later.
+
+      A bare token is left alone; anything with a space or a shell-significant
+      character is wrapped in double quotes, which is what both cmd and
+      PowerShell accept for a path. A value that itself contains a double quote
+      cannot be embedded safely, so it is refused instead of being mangled into
+      something that looks right and runs somewhere else.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value)
+    if ($Value.Contains('"')) {
+        throw (New-RelayFailure 'RLY443' "a command-line value contains a double quote and cannot be embedded safely: $Value")
+    }
+    if ($Value -match '^[A-Za-z0-9._:/\\-]+$') { return $Value }
+    return '"' + $Value + '"'
+}
+
+function Get-TrackingEntryCommand {
+    <#
+      The command line one scheduled run executes: the real entry point, called
+      with the parameters the real entry point has.
+
+      `Relay-Tracked.ps1` takes one `-Mode` and separate flags; there is no
+      `-Precheck` and no `-Tick` parameter. Both strings below are built here and
+      nowhere else, and the test suite binds them back against the entry point so
+      a rename of either side cannot pass unnoticed.
+
+      The store path is passed explicitly: the run happens in a fresh
+      conversation, so nothing about its working directory or environment may
+      decide where the request state lives.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Script,
+        [Parameter(Mandatory)][string]$ConfigPath,
+        [Parameter(Mandatory)][string]$StorePath,
+        [Parameter(Mandatory)][string]$RequestId,
+        [Parameter(Mandatory)][ValidateSet('precheck', 'tick')][string]$Mode,
+        [switch]$Execute,
+        [switch]$Json
+    )
+    $parts = @(
+        'pwsh', '-NoProfile', '-File', (Format-TrackedCommandArg $Script),
+        '-ConfigPath', (Format-TrackedCommandArg $ConfigPath),
+        '-StorePath', (Format-TrackedCommandArg $StorePath),
+        '-Mode', $Mode,
+        '-RequestId', (Format-TrackedCommandArg $RequestId)
+    )
+    if ($Execute) { $parts += '-Execute' }
+    if ($Json) { $parts += '-Json' }
+    return ($parts -join ' ')
+}
+
 function Get-TrackingPrecheckCommand {
-    param([Parameter(Mandatory)][string]$Script, [Parameter(Mandatory)][string]$ConfigPath, [Parameter(Mandatory)][string]$RequestId)
-    return ('pwsh -NoProfile -File "{0}" -ConfigPath "{1}" -Precheck -RequestId {2}' -f $Script, $ConfigPath, $RequestId)
+    param(
+        [Parameter(Mandatory)][string]$Script,
+        [Parameter(Mandatory)][string]$ConfigPath,
+        [Parameter(Mandatory)][string]$RequestId,
+        [Parameter(Mandatory)][string]$StorePath
+    )
+    return (Get-TrackingEntryCommand -Script $Script -ConfigPath $ConfigPath -StorePath $StorePath -RequestId $RequestId -Mode 'precheck')
 }
 
 function Get-TrackingAutomationPlan {
@@ -777,7 +838,8 @@ function Get-TrackingAutomationPlan {
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)]$Record,
-        [Parameter(Mandatory)][string]$Script
+        [Parameter(Mandatory)][string]$Script,
+        [string]$StorePath
     )
     $bot = [string](Get-RelayField $Config 'bot')
     if ([string]::IsNullOrWhiteSpace($bot)) {
@@ -785,14 +847,17 @@ function Get-TrackingAutomationPlan {
     }
     $requestId = [string](Get-RelayField $Record 'id')
     $configPath = [string](Get-RelayField $Config 'path')
-    $precheck = Get-TrackingPrecheckCommand -Script $Script -ConfigPath $configPath -RequestId $requestId
+    $storePath = if ([string]::IsNullOrWhiteSpace($StorePath)) { Get-TrackingStorePath -Config $Config } else { [System.IO.Path]::GetFullPath($StorePath) }
+    $precheck = Get-TrackingEntryCommand -Script $Script -ConfigPath $configPath -StorePath $storePath `
+        -RequestId $requestId -Mode 'precheck'
 
     $tick = [string](Get-RelayField $Config 'tickCommand')
     if ([string]::IsNullOrWhiteSpace($tick)) {
-        $tick = ('pwsh -NoProfile -File "{0}" -ConfigPath "{1}" -Tick -RequestId {2} -Execute -Json' -f $Script, $configPath, $requestId)
+        $tick = Get-TrackingEntryCommand -Script $Script -ConfigPath $configPath -StorePath $storePath `
+            -RequestId $requestId -Mode 'tick' -Execute -Json
     }
     else {
-        $tick = $tick.Replace('{id}', $requestId).Replace('{config}', $configPath).Replace('{script}', $Script)
+        $tick = $tick.Replace('{id}', $requestId).Replace('{config}', $configPath).Replace('{script}', $Script).Replace('{store}', $storePath)
     }
 
     # No spaces: the name is what the trial matches on when the create reply
@@ -803,6 +868,7 @@ function Get-TrackingAutomationPlan {
     if ([string]::IsNullOrWhiteSpace($runsIn)) { $runsIn = 'new' }
     $resultsTo = [string](Get-RelayField $Config 'resultsTo')
     if ([string]::IsNullOrWhiteSpace($resultsTo)) { $resultsTo = 'none' }
+    $promptText = ("Run exactly this one relay tick, and do nothing else: {0} . Do not type into any page, do not resend, and do not create or remove any automation yourself beyond what that command does." -f $tick)
     $createParts = @(
         'automations', 'create',
         '--bot', $bot,
@@ -810,7 +876,7 @@ function Get-TrackingAutomationPlan {
         '--trigger', [string](Get-RelayField $Config 'schedule'),
         '--precheck', $precheck,
         '--precheck-timeout', '60',
-        '--prompt', ("Run exactly this one relay tick, and do nothing else: {0} . Do not type into any page, do not resend, and do not create or remove any automation yourself beyond what that command does." -f $tick)
+        '--prompt', $promptText
     )
     $createParts += @('--runs-in', $runsIn, '--results-to', $resultsTo, '--json')
 
@@ -819,8 +885,10 @@ function Get-TrackingAutomationPlan {
         schedule = [string](Get-RelayField $Config 'schedule')
         runsIn   = $runsIn
         resultsTo = $resultsTo
+        storePath = $storePath
         precheck = $precheck
         tick     = $tick
+        prompt   = $promptText
         create   = $createParts
         remove   = @('automations', 'remove', '<AUTOMATION_ID>', '--json')
         list     = @('automations', 'list', '--json')
@@ -1565,6 +1633,7 @@ Test-TrackingLive, Test-TrackingTerminal, Add-TrackingEvent, Set-TrackingState,
 Get-TrackingConversationFingerprint, ConvertTo-TrackingPageModel, Read-TrackingPageModel,
 Get-TrackingMarkerReport, Remove-TrackingMarker, Get-TrackingTextHash, New-TrackingRecord,
 Get-TrackingConfig, Resolve-TrackingTab, Test-TrackingCompletion, New-TrackingDeliveryPlan,
-Get-TrackingPrecheckCommand, Get-TrackingAutomationPlan, Read-TrackingAutomationId,
+Format-TrackedCommandArg, Get-TrackingEntryCommand, Get-TrackingPrecheckCommand,
+Get-TrackingAutomationPlan, Read-TrackingAutomationId,
 Invoke-TrackingAutomationCreate, Remove-TrackingAutomation, Start-TrackedRequest, Invoke-TrackingTick,
 Set-TrackedRequestRebind, Set-TrackedRequestAbandoned, Get-TrackingStatus, Test-TrackingPrecheck

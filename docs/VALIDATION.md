@@ -62,6 +62,25 @@ the removal call (removal deletes the run history), and a tick now plans
 Self-removal therefore moved from "unverified" to "verified"; the cross-chat
 reply from a scheduled run is the one end-to-end item still open.
 
+The first live run against a real ChatGPT conversation then found a defect the
+offline suite could not: the plan generated `-Precheck` and `-Tick` as if they
+were entry-point parameters, while `Relay-Tracked.ps1` only has `-Mode precheck`
+and `-Mode tick`, so the first scheduled run was skipped by parameter binding.
+The generator now builds both strings in one place (`Get-TrackingEntryCommand`),
+quotes every non-token value, passes `-StorePath` explicitly, and refuses a value
+containing a double quote (`RLY443`); the suite feeds the generated lines back
+through `pwsh -Command` and `cmd /c` into the real entry point, so an argv that
+names a parameter that does not exist now fails the build instead of the run.
+That skipped run also settled the precheck skip path by observation (non-zero
+skips), while the continue-on-zero half remains unobserved.
+
+Visible quota signals were probed for ChatGPT and **not** wired: this build
+exposes no structural limit marker at all, and the only text hit (`次数`) sits in
+ordinary interface chrome with no limit in effect — a false positive would be
+terminal (`send_rejected`) and would close a live request, so a blocked send
+stays an unconfirmed case that surfaces as an unconfirmed send, an uncertain
+dispatch, or a timeout.
+
 ## Test suite
 
 ```powershell
@@ -98,7 +117,7 @@ is checked by the same suite that is described here.
 pwsh -NoProfile -File .\tests\Run-Tracked-Tests.ps1
 ```
 
-Result: **79 passed, 0 failed.**
+Result: **86 passed, 0 failed.**
 
 | area | cases | proves |
 | --- | --- | --- |
@@ -113,6 +132,7 @@ Result: **79 passed, 0 failed.**
 | binding and rebind | 5 | a reopened tab re-binds by fingerprint; a tab showing another conversation is refused; the raw selection rules are reused; a rebind is refused without the marker turn and applied only on `-Execute` |
 | automation | 11 | the plan is one cron run per minute, `--runs-in new --results-to none`, with a precheck, and creates nothing; an explicit chat results-to is possible but never the default; an unusable `runsIn`/`resultsTo` is refused; a missing bot name is refused; create confirms the listed id; an id-less create is recovered from the listing by its unique name; a create that cannot be found again is a loud stop; removal is confirmed by listing again; an unconfirmed removal stays recorded; the precheck keeps live runs and skips finished ones; an abandoned request still loses its automation |
 | housekeeping order | 1 | the store already says `delivered`, with the receipt recorded, at the moment the automation removal call arrives — because removal takes the run history with it |
+| generated argv binding | 7 | a value with a space is quoted and one containing a double quote is refused (`RLY443`); the generated precheck line, run through `pwsh -Command`, exits 0 while the request is live and 1 once it is finished, with no parameter-binding error; the same line also parses under `cmd /c`; the generated tick line binds every flag and stops at `RLY422` on a missing store, before any browser work; a made-up `-Precheck` flag is refused by the entry point, which is the live failure this area exists for; the shipped docs name the same flags the generator emits |
 | restart | 3 | a send interrupted before confirmation recovers to `sent` without resending; a send that cannot be proven becomes `uncertain_dispatch`; a fresh module load rebuilds the request from disk |
 
 Every case uses an injected fake invoker with synthetic page reads from
@@ -189,3 +209,7 @@ code, a desktop adapter, or a copy of an installed profile.
 - `observe.readExpression` and the optional page completion signal are
   site-specific. Without a signal the trial falls back to quiescence, which is
   weaker against a page that pauses mid-answer.
+- A blocked or quota-refused send on ChatGPT is unconfirmed: no structural limit
+  marker exists on that page, and a text-based one would fire on ordinary
+  interface wording. The failure is safe (nothing is resent, the request ends as
+  unconfirmed, uncertain or timed out) but it is not reported as `send_rejected`.

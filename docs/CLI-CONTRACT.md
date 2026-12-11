@@ -80,7 +80,8 @@ edited or removed** while validating them.
 | purpose | command | options relied on |
 | --- | --- | --- |
 | read the conversation | `orca eval` | `--page`, `--expression` returning one object |
-| create the one temporary automation | `orca automations create` | `--bot`, `--name`, `--trigger <cron>`, `--precheck`, `--precheck-timeout`, `--prompt`, `--runs-in chat:<id>`, `--results-to chat`, `--json` |
+| create the one temporary automation | `orca automations create` | `--bot`, `--name`, `--trigger <cron>`, `--precheck`, `--precheck-timeout`, `--prompt`, `--runs-in new`, `--results-to none`, `--json` |
+| fix the strings on an automation already created | `orca automations edit <id>` | `--precheck`, `--prompt` |
 | confirm its id | `orca automations list` | `--json` |
 | remove it | `orca automations remove` | `<id>`, `--json` |
 | disarm it if removal is unconfirmed | `orca automations edit` | `--disabled`, or `--trigger none` |
@@ -136,3 +137,18 @@ touched no website and no external chat (cron `* * * * *`, `--runs-in new`,
 - The trial plans `--runs-in new --results-to none`, so a one-minute tick never
   writes into a chat. `--results-to chat` remains available as a setting but is
   not the default, for the obvious reason.
+
+Two things about `--precheck` and `--prompt` that only a live run shows:
+
+- both take a **command line as a value**, and Orca runs the precheck later in
+  its own shell, so anything inside them has to survive being parsed twice. Paths
+  with spaces are wrapped in double quotes by `Format-TrackedCommandArg`; a value
+  containing a double quote is refused (`RLY443`) instead of being mangled. The
+  module passes these as argv elements straight to `orca`, so nothing it creates
+  goes through a shell of ours at all — the quoting exists for the run Orca
+  performs and for a human reading `-Mode plan`.
+- the command inside them must name the entry point's **real** parameters. The
+  first live trial run was skipped precisely because a generated argv said
+  `-Precheck` where the entry point only has `-Mode precheck`; the strings are
+  now built in one place and the suite binds them against the entry point
+  through a real shell, so a rename on either side fails the build.

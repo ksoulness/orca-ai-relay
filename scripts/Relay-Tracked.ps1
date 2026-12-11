@@ -100,7 +100,7 @@ try {
                 $storePath = if ([string]::IsNullOrWhiteSpace($StorePath)) { Get-TrackingStorePath -Config $config } else { [System.IO.Path]::GetFullPath($StorePath) }
                 $planStore = Read-TrackingStore -Path $storePath
                 $planRecord = Get-TrackingRequest -Store $planStore -RequestId $result.requestId
-                $plan = Get-TrackingAutomationPlan -Config $config -Record $planRecord -Script $scriptPath
+                $plan = Get-TrackingAutomationPlan -Config $config -Record $planRecord -Script $scriptPath -StorePath $storePath
                 if (-not $Json) {
                     Write-Output ''
                     Write-Output 'temporary automation (one per request, every minute by default):'
@@ -180,7 +180,7 @@ try {
             $storePathResolved = if ([string]::IsNullOrWhiteSpace($StorePath)) { Get-TrackingStorePath -Config $config } else { [System.IO.Path]::GetFullPath($StorePath) }
             $store = Read-TrackingStore -Path $storePathResolved
             $record = Get-TrackingRequest -Store $store -RequestId $RequestId
-            $plan = Get-TrackingAutomationPlan -Config $config -Record $record -Script $scriptPath
+            $plan = Get-TrackingAutomationPlan -Config $config -Record $record -Script $scriptPath -StorePath $storePathResolved
             $result = [pscustomobject]@{
                 requestId = $RequestId
                 name      = $plan.name
@@ -189,6 +189,7 @@ try {
                 resultsTo = $plan.resultsTo
                 precheck  = $plan.precheck
                 tick      = $plan.tick
+                prompt    = $plan.prompt
                 create    = $plan.create
                 remove    = $plan.remove
             }
@@ -200,8 +201,9 @@ try {
                 Write-Output ("runs in:  {0}   results to: {1}   (a tick stays silent unless resultsTo says otherwise)" -f $plan.runsIn, $plan.resultsTo)
                 Write-Output ("precheck: " + $plan.precheck)
                 Write-Output ("tick:     " + $plan.tick)
+                Write-Output ("prompt:   " + $plan.prompt)
                 Write-Output ("remove:   orca " + (($plan.remove -join ' ').Replace('<AUTOMATION_ID>', '<the id create returned>')))
-                Write-Output 'the precheck and prompt values contain spaces and quotes: -CreateAutomation passes them as single arguments, so create it that way rather than retyping this line in a shell'
+                Write-Output 'precheck, tick and prompt above are the exact values to use: for a new automation prefer -CreateAutomation, which passes them as single arguments, and to repair an existing one use them with orca automations edit --precheck / --prompt'
                 Write-Output 'nothing was created'
             }
         }

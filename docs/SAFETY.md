@@ -126,6 +126,7 @@ Codes used only by the opt-in tracked trial (`Relay-Tracked.ps1`):
 | `RLY440` | 2 | no `tracking.bot`, so no temporary automation can be planned |
 | `RLY441` | 2 | `observe.readExpression` did not return the expected object |
 | `RLY442` | 2 | the temporary automation was created but its id could not be read; remove it by hand |
+| `RLY443` | 2 | a value that has to go into a generated command line contains a double quote and cannot be embedded safely |
 
 ## Data hygiene for anyone sharing this repo
 

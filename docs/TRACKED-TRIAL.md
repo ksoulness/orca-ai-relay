@@ -63,13 +63,59 @@ operator asks for it after a confirmed send, and removed once the answer is
 handed back (or at the documented deadline, or on any other terminal state):
 
 ```
-orca automations create --bot <bot> --name "relay <request>" \
+orca automations create --bot <bot> --name relay-<request> \
   --trigger "*/1 * * * *" \
-  --precheck "pwsh -NoProfile -File <repo>/scripts/Relay-Tracked.ps1 -ConfigPath <cfg> -Precheck -RequestId <id>" \
+  --precheck "pwsh -NoProfile -File \"<repo>/scripts/Relay-Tracked.ps1\" -ConfigPath \"<cfg>\" -StorePath \"<store>\" -Mode precheck -RequestId <id>" \
   --precheck-timeout 60 \
-  --prompt "Run exactly this one relay tick, and do nothing else: ... -Tick -RequestId <id> -Execute -Json ..." \
+  --prompt "Run exactly this one relay tick, and do nothing else: pwsh -NoProfile -File \"<repo>/scripts/Relay-Tracked.ps1\" -ConfigPath \"<cfg>\" -StorePath \"<store>\" -Mode tick -RequestId <id> -Execute -Json . Do not type into any page, do not resend, and do not create or remove any automation yourself beyond what that command does." \
   --runs-in new --results-to none --json
 ```
+
+The command lines above are generated, not retyped. `Relay-Tracked.ps1` has one
+`-Mode` plus ordinary flags; there is no `-Precheck` and no `-Tick` parameter,
+and a first live trial run proved exactly why that matters: an argv naming
+`-Precheck` binds against nothing, so the first scheduled run was skipped. Both
+strings are now built by one function, `Get-TrackingEntryCommand`, and the test
+suite feeds the generated `precheck` and `tick` lines back through a real shell
+into the real entry point (`pwsh -Command`, and `cmd /c` for the second parser),
+asserting they exit 0 / 1 / 2 as expected instead of failing parameter binding.
+
+Quoting on Windows, since that is where this runs:
+
+- every value that is not a bare token — any path with a space — is wrapped in
+  double quotes by `Format-TrackedCommandArg`, which is what both `cmd` and
+  PowerShell accept for a path;
+- a value that itself contains a double quote cannot be embedded safely, so it is
+  refused (`RLY443`) rather than silently mangled into something that looks
+  right and runs somewhere else;
+- the request id is a bare token by construction (`req-<hex>`), so it needs no
+  quoting, and `-StorePath` is passed explicitly because the run happens in a
+  fresh conversation with no useful working directory;
+- `-Mode precheck` and `-Mode tick` are *values* of `-Mode`, so they are never
+  quoted and never joined: `-Mode precheck`, not `-Modeprecheck`.
+
+The `\"` in the block above are literal double quotes, there because the whole
+command is itself passed as one quoted value. The module never builds this as a
+shell string: it passes argv elements straight to `orca`, which is why the plan
+can be trusted and a hand-retyped copy cannot. Prefer `-CreateAutomation`.
+
+### Fixing an automation an older build created
+
+An automation planned before this fix carries the made-up `-Precheck`, so its
+every run is skipped. It does not need to be recreated; edit the two command
+strings in place (nothing runs when you edit):
+
+```powershell
+orca automations edit <automation-id> `
+  --precheck "pwsh -NoProfile -File `"<repo>\scripts\Relay-Tracked.ps1`" -ConfigPath `"<cfg>`" -StorePath `"<store>`" -Mode precheck -RequestId <request>"
+
+orca automations edit <automation-id> `
+  --prompt "Run exactly this one relay tick, and do nothing else: pwsh -NoProfile -File `"<repo>\scripts\Relay-Tracked.ps1`" -ConfigPath `"<cfg>`" -StorePath `"<store>`" -Mode tick -RequestId <request> -Execute -Json . Do not type into any page, do not resend, and do not create or remove any automation yourself beyond what that command does."
+```
+
+`-Mode plan` prints both strings exactly as this build would create them, so
+copy them from there rather than retyping; then confirm with
+`orca automations show <automation-id>`.
 
 The tick is deliberately silent. `--runs-in new` gives every run a fresh
 conversation and `--results-to none` posts nothing anywhere, because a
@@ -155,6 +201,33 @@ page and must return (or JSON-encode) an object with:
 if it has no capture group, group 1 otherwise, or the group `conversationGroup`
 names). Only a hash of destination plus key is stored — never the URL.
 
+### Visible quota signals: shipped only when reliable
+
+`send.status` is opt-in per page, and it was deliberately **not** wired for
+ChatGPT. What was measured on the live relay conversation, read-only and with
+boolean answers only:
+
+| candidate signal | result |
+| --- | --- |
+| any DOM attribute anywhere matching `limit`, `quota`, `rate limit`, `throttle`, `upsell`, `cap` | 0 matches |
+| error surfaces (`[data-testid*="error"]`, `[role="alert"]`) | 0 |
+| English limit wording in the page text | not present |
+| Chinese limit wording, matched token by token | only `次数` matched, and it sits **outside** the conversation, in ordinary interface chrome |
+| composer `contenteditable` | `"true"` (so "the composer went read-only" is not a usable signal either, at least not today) |
+
+That last row is why no quota detector is shipped. A text match for `次数` fires
+on the page as it is right now, with no limit in effect — and a false positive
+would be classified as `send_rejected`, which is terminal: a perfectly live
+question would be closed and never tracked. A structural signal would be safe to
+use, but this build exposes none.
+
+So a blocked or refused send on ChatGPT is left as an **unconfirmed** case. It
+surfaces as the safe failure instead: the composer keeps the text (unconfirmed
+send) or the marker turn never appears (`uncertain_dispatch`), or the deadline
+passes (`timed_out`). None of those resend, none fall back, and each is reported
+in `-Mode status`. Wiring a real signal is a one-line change to
+`observe.readExpression` once a limit state can actually be observed on the page.
+
 ## Commands
 
 ```powershell
@@ -211,7 +284,7 @@ Either way the record says `verifiable: false`.
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-79 cases in `tests/Run-Tracked-Tests.ps1`, plus the raw suite and the data
+86 cases in `tests/Run-Tracked-Tests.ps1`, plus the raw suite and the data
 audit. Verified by reading the installed CLI (`orca 1.4.304`):
 `orca automations create|edit|remove|list|show|trigger-options --help`, and
 `orca orchestration reply --help` (`--id`, `--body-file`, `--from`).
@@ -238,6 +311,19 @@ unreadable id in the create reply is no longer a dead end: the trial looks the
 automation up by the unique name the request owns, and only stops loudly when
 nothing — or more than one automation — carries that name.
 
+The first live run against a real ChatGPT conversation then settled two more
+things, one of them by failing:
+
+- a unique user turn carrying the marker, and its answer, were observed on the
+  real page, so the marker round trip works outside the fakes;
+- the first **scheduled** run was skipped, because the generated argv said
+  `-Precheck` while the entry point only has `-Mode precheck`. That is a real
+  skip caused by a non-zero precheck, so Orca's skip-on-non-zero behaviour is now
+  observed rather than merely documented — and the generator, its docs and the
+  suite were fixed so that the strings are built in one place and bound back
+  against the entry point through a real shell (`pwsh -Command` and `cmd /c`),
+  which is what the old self-consistent string assertions could never catch.
+
 **Still not verified at runtime.** Each one is a step of the live trial below:
 
 1. That `orca automations create --json` returns the new id where
@@ -248,9 +334,8 @@ nothing — or more than one automation — carries that name.
    `--from` set to the asking handle, wakes the original chat — help text says a
    reply returns to its sender by itself, and the receipt is the confirmation
    this trial relies on. **This is the one remaining end-to-end unknown.**
-3. That `--precheck` exits behave as documented (0 continues, anything else
-   skips) on this Orca build. The isolated smoke test did not exercise a
-   precheck.
+3. That a *successful* precheck keeps the run: skip-on-failure is observed, the
+   continue-on-zero half has not been seen from Orca itself yet.
 4. That `--missed-run-grace-minutes` is needed at all: a one-minute schedule on
    a sleeping machine can miss runs, and this trial does not set the grace
    window yet.

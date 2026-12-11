@@ -1016,6 +1016,127 @@ Test-Case 'rebind: applied only on -Execute, and only when the marker turn is th
 
 # ------------------------------------------------------- automation ----
 
+Test-Case 'binding: a command-line value is quoted, and an unquotable one is refused' {
+    Assert-Equal 'req-synthetic-1' (Format-TrackedCommandArg 'req-synthetic-1')
+    Assert-Equal '"C:\a b\relay.ps1"' (Format-TrackedCommandArg 'C:\a b\relay.ps1')
+    Assert-Equal 'C:\plain\relay.ps1' (Format-TrackedCommandArg 'C:\plain\relay.ps1')
+    [void](Assert-Fails { Format-TrackedCommandArg 'a"b' } 'RLY443')
+}
+
+Test-Case 'binding: a path with a space survives the shell round trip' {
+    $dir = New-TempDir
+    $cfgPath = New-TrackedConfigPath -StorePath $dir
+    $cfg = Get-TrackingConfig -Path $cfgPath
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+
+    # The entry point, its module and the config all live under a path with a
+    # space, which is the ordinary Windows case this quoting exists for.
+    $spaced = Join-Path ([System.IO.Path]::GetTempPath()) ("relay space {0}" -f ([guid]::NewGuid().ToString('n').Substring(0, 6)))
+    New-Item -ItemType Directory -Path $spaced -Force | Out-Null
+    foreach ($name in 'Relay-Tracked.ps1', 'Relay-Tracked.psm1', 'DotRelay.psm1') {
+        Copy-Item -LiteralPath (Join-Path $repoRoot "scripts/$name") -Destination (Join-Path $spaced $name) -Force
+    }
+    $spacedCfg = Join-Path $spaced 'relay tracked config.json'
+    Copy-Item -LiteralPath $cfgPath -Destination $spacedCfg -Force
+
+    $plan = Get-TrackingAutomationPlan -Config $cfg -Record $record `
+        -Script (Join-Path $spaced 'Relay-Tracked.ps1') -StorePath $dir
+    Assert-Contains $plan.precheck '"' 'a path with a space is quoted in the generated line'
+
+    $cmdOut = (& cmd /c $plan.precheck 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    Assert-Equal 0 $LASTEXITCODE "spaced-path precheck through cmd: $cmdOut"
+    Assert-Contains $cmdOut 'needs ticks'
+
+    $psOut = (& pwsh -NoProfile -Command $plan.precheck 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    Assert-Equal 0 $LASTEXITCODE "spaced-path precheck through pwsh: $psOut"
+    Assert-Contains $psOut 'needs ticks'
+    Remove-Item -LiteralPath $spaced -Recurse -Force
+}
+
+Test-Case 'binding: the generated precheck command runs through a shell against the real entry point' {
+    $dir = New-TempDir
+    $cfgPath = New-TrackedConfigPath -StorePath $dir
+    $cfg = Get-TrackingConfig -Path $cfgPath
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $plan = Get-TrackingAutomationPlan -Config $cfg -Record $record `
+        -Script (Join-Path $repoRoot 'scripts/Relay-Tracked.ps1') -StorePath $dir
+
+    # The real thing: a shell parses the generated line, and the real entry
+    # point binds its own parameters. Anything misnamed or unquoted fails here.
+    $live = (& pwsh -NoProfile -Command $plan.precheck 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    $liveCode = $LASTEXITCODE
+    Assert-Equal 0 $liveCode "precheck on a live request: $live"
+    Assert-Contains $live 'needs ticks' 'the entry point really ran'
+    Assert-False ($live -match "(?i)parameter cannot be found|无法找到|不是有效的") "no binding error: $live"
+
+    Set-TrackedRequestAbandoned -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Execute | Out-Null
+    $done = (& pwsh -NoProfile -Command $plan.precheck 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    $doneCode = $LASTEXITCODE
+    Assert-Equal 1 $doneCode "precheck on a finished request: $done"
+    Assert-Contains $done 'finished' 'the run is skipped once the request is over'
+}
+
+Test-Case 'binding: the same generated line also parses under cmd' {
+    $dir = New-TempDir
+    $cfgPath = New-TrackedConfigPath -StorePath $dir
+    $cfg = Get-TrackingConfig -Path $cfgPath
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $plan = Get-TrackingAutomationPlan -Config $cfg -Record $record `
+        -Script (Join-Path $repoRoot 'scripts/Relay-Tracked.ps1') -StorePath $dir
+    $out = (& cmd /c $plan.precheck 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    Assert-Equal 0 $LASTEXITCODE "cmd parse: $out"
+    Assert-Contains $out 'needs ticks'
+}
+
+Test-Case 'binding: the generated tick command binds every flag before it touches anything' {
+    $dir = New-TempDir
+    $cfgPath = New-TrackedConfigPath -StorePath $dir
+    $cfg = Get-TrackingConfig -Path $cfgPath
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $plan = Get-TrackingAutomationPlan -Config $cfg -Record $record `
+        -Script (Join-Path $repoRoot 'scripts/Relay-Tracked.ps1') -StorePath $dir
+
+    # With the store gone the tick stops at "no such request", which is before
+    # any tab, page or automation work: so this proves the flags bound without
+    # touching a browser. cmd is used for the exit code because `pwsh -Command`
+    # normalises any non-zero child code to 1.
+    Remove-Item -LiteralPath $dir -Recurse -Force
+    $out = (& cmd /c $plan.tick 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    $code = $LASTEXITCODE
+    Assert-Equal 2 $code "tick against a missing store: $out"
+    Assert-Contains $out 'RLY422' 'the entry point ran and refused the unknown request'
+    Assert-False ($out -match "(?i)parameter cannot be found|无法找到") "no binding error: $out"
+}
+
+Test-Case 'binding: the entry point refuses a made-up -Precheck flag' {
+    # The regression this suite exists for: a generated argv that names a flag
+    # the entry point never had.
+    $entry = Join-Path $repoRoot 'scripts/Relay-Tracked.ps1'
+    $out = (& pwsh -NoProfile -File $entry -ConfigPath (Join-Path $fixtureDir 'tracked-config.json') -Precheck -RequestId 'req-synthetic-1' 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
+    $code = $LASTEXITCODE
+    Assert-True ($code -ne 0) "a parameter-style flag must fail: $out"
+    Assert-Contains $out 'Precheck' 'the failure names the parameter'
+}
+
+Test-Case 'binding: the shipped docs name the same flags the generator emits' {
+    $docs = Get-Content -LiteralPath (Join-Path $repoRoot 'docs/TRACKED-TRIAL.md') -Raw
+    Assert-Contains $docs '-Mode precheck' 'the documented argv uses the real parameter'
+    Assert-Contains $docs '-Mode tick' 'the documented tick uses the real parameter'
+    Assert-False ($docs -match '-Precheck\s+-RequestId') 'no documented made-up flag'
+}
+
 Test-Case 'automation: the plan is one scheduled run per minute with a precheck, and creates nothing' {
     $dir = New-TempDir
     $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
@@ -1031,9 +1152,14 @@ Test-Case 'automation: the plan is one scheduled run per minute with a precheck,
     Assert-Contains $line '--runs-in new'
     Assert-Contains $line '--results-to none'
     Assert-False ($line.Contains('--results-to chat')) 'a one-minute tick never posts into a chat'
-    Assert-Contains $line '-Precheck'
-    Assert-Contains $line '-Tick' 'the tick is named'
+    Assert-Contains $line '-Mode precheck' 'the precheck calls the real parameter'
+    Assert-Contains $line '-Mode tick' 'the tick calls the real parameter'
     Assert-Contains $line '-Execute' 'the tick acts, so the automation is not a no-op'
+    Assert-Contains $line '-StorePath' 'the run is told where the store is, not left to guess it'
+    Assert-False ($line -match '\s-Precheck\b') 'no made-up -Precheck flag'
+    Assert-False ($line -match '\s-Tick\b') 'no made-up -Tick flag'
+    Assert-Contains $plan.prompt $plan.tick 'the prompt carries the exact tick command'
+    Assert-Contains $plan.prompt 'do nothing else' 'the prompt bounds what the run may do'
     Assert-Equal 0 (Get-TrackedCalls 'automations create').Count 'nothing was created'
     Assert-Contains ($plan.remove -join ' ') '<AUTOMATION_ID>'
 }
