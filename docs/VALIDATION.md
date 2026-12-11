@@ -490,10 +490,10 @@ How it was verified, on this machine, PowerShell 7.7.1:
 
 | check | result |
 | --- | --- |
-| `pwsh -NoProfile -File tests/Run-Tracked-Tests.ps1` | 132 passed, 0 failed (was 111 before this pass; the new cases are the heartbeat, the three stall reasons, the once-per-episode report, the send verdicts, the 40k-character three-bubble handback, the adapter config shape, the preflight's read-only guarantees, its empty-page refusal, the adapter's hygiene checks, and eight limit-card cases) |
+| `pwsh -NoProfile -File tests/Run-Tracked-Tests.ps1` | 134 passed, 0 failed (was 111 before this pass; the new cases are the heartbeat, the three stall reasons, the once-per-episode report, the send verdicts, the 40k-character three-bubble handback, the adapter config shape, the preflight's read-only guarantees, its empty-page refusal, the adapter's hygiene checks, and ten limit-card cases including the once-only notice with its held cleanup and safe-timeout release) |
 | `pwsh -NoProfile -File tests/Run-Tests.ps1` | 58 passed, 0 failed (the raw path is untouched) |
 | `node tests/gemini-dom.test.js` | 17 passed, 0 failed (turns/answers pairing, reasoning exclusion, the completion signal's three states, off-screen line rebuilding, tier degradation, the send hint, and that the adapter reads no cookie, storage, websocket or internal API) |
-| `node tests/agy-quota.test.js` | 11 passed, 0 failed (a card in the newest answer; an older card invisible; prose that mentions a limit; a card without the error label; the right words with no card role; an answer-length blob; no answer container; an unsubstituted selector; banner corroboration only after a match; no card text returned; DOM-only hygiene) |
+| `node tests/agy-quota.test.js` | 12 passed, 0 failed (a card in the newest answer; an older card invisible; an old card beside the current one, where only the current facts come back; prose that mentions a limit; a card without the error label; the right words with no card role; an answer-length blob; no answer container; an unsubstituted selector; banner corroboration only after a match; no card text returned; DOM-only hygiene) |
 | `node tests/gemini-dom.test.js` equivalence case | the adapter's line-boundary rule returns exactly what `templates/page-text.js` returns on the same stand-in DOM, so the duplicated rule cannot drift unnoticed |
 | preflight guard | the fake-invoker preflight issues no `fill`, `keypress`, `click`, `automations` or reply call, and creates no `state.json` |
 | stall guard | a 5-tick silent run leaves the record `sent`, delivers nothing and logs exactly one `tick_stalled` event |
@@ -511,6 +511,34 @@ The limit-card rules come from a live observation reported by the coordinator �
 a card in the newest assistant turn, after a confirmed unique send, with no model
 answer and ticks that kept reading "no answer" — and not from a page this pass
 opened. This pass read, sent and created nothing on that tab.
+
+## One live read-only preflight, on the real Gemini tab
+
+Between those offline passes, `-Mode preflight` was run **once**, read-only, on
+the already-open signed-in Gemini conversation, through a private local config
+kept outside version control (`*.local.json`, never committed):
+
+```text
+verdict:       ready
+read:          turns=1 answers=1 pairedAnswers=1  completion=marker  pageSignal=True
+page now says: complete=True streaming=False send=ok
+warning:       none: the read matches this page
+```
+
+What that settled, and no more: the shipped `gemini-dom` adapter's **tier-1**
+selectors all matched on the live page with nothing degraded
+(`turns`, `answers`, `actions`, `editor` each hit once; `stop` and the send
+control were absent, which is the idle state); the page pairs its answers with
+user turns, so a multi-bubble reply can be joined there; and the page exposes a
+completion signal, so completion does not have to lean on quiescence. It typed
+nothing, sent nothing, created nothing and wrote no store.
+
+What it did not settle: that a send is accepted, that the marker turn appears, or
+that an answer completes — those still need one live request, which remains the
+operator's decision. The live `send` slot matched nothing at tier 1-3 on this
+page, so the adapter's "send control is disabled under text" hint is inactive
+there; submission for that destination is the configured `send.key`, not a
+button.
 
 ## Provenance
 

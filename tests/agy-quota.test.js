@@ -161,6 +161,19 @@ check('card: an older card is invisible, because only the newest answer is read'
     assertEqual('no_card_in_newest_answer', quota.reason, 'reason');
 });
 
+check('card: an old unrelated card on the same page never supplies the current facts', () => {
+    // The exact situation the live page showed while preparing: yesterday's card
+    // is still rendered, and today's turn has its own. Only the newest card may
+    // be reported, and only its own reset window may come back.
+    const OLD_CARD = 'Error\nYou reached your 5-hour third-party usage limit\nResets in 9 days\nModel: synthetic-model-old';
+    const doc = makeDocument([answerTurn({ cardText: OLD_CARD }), answerTurn({ cardText: CARD_TEXT })]);
+    const quota = readQuota(doc, '.answer', '');
+    assertEqual(true, quota.present, 'present');
+    assertEqual(1, quota.index, 'the newest answer is the one that answered');
+    assertEqual('3 hours', quota.resetIn, 'the current reset window, never the old one');
+    assertEqual('synthetic-model-one', quota.model, 'the current model, never the old one');
+});
+
 check('card: ordinary answer text that mentions a limit is never a card', () => {
     const doc = makeDocument([answerTurn({ answerText: 'I hit the rate limit three times, then reached the goal.' })]);
     const quota = readQuota(doc, '.answer', '');

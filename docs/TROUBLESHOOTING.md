@@ -246,9 +246,15 @@ Either supply an `observe` read that reports `answerTurns`, or keep `action` at
 its default `report`, which never closes anything.
 
 If the notice is `uncertain`, the handback call failed. The notice itself is
-still on disk at the path `-Mode status` printed, and it is never re-sent
-automatically: repeating a handback into someone's chat is worse than a notice
-that has to be read from the store.
+still on disk at the path `-Mode status` printed, and it is never re-sent: a
+second copy in someone's chat is worse than a notice that has to be read from the
+store. The cleanup is held until the request's documented deadline, which
+`-Mode status` prints as `cleanup held (awaiting_status_confirmation) until <time>`;
+when that time passes, the automation is removed and the record gains one
+`status_handback_expired` event. Until then the ticks keep running and do nothing
+but hold — that is the safe timeout working, not a leak. If you want the
+automation gone sooner, `orca automations remove <id>` is the same act the
+deadline would perform.
 
 ## The preflight says the page does not match the destination
 

@@ -203,6 +203,9 @@ try {
                     if ($item.statusPath) {
                         Write-Output ("    status notice handed back ({0}): {1}" -f $item.payload, $item.statusPath)
                     }
+                    if ($item.holdReason) {
+                        Write-Output ("    cleanup held ({0}) until {1}: the notice is never re-sent, and the deadline is what releases it" -f $item.holdReason, $item.holdUntil)
+                    }
                     if ($item.deliveryUncertain) {
                         Write-Output ("    handback unconfirmed; the answer file is kept at {0} and is never re-sent automatically" -f $item.answerPath)
                     }

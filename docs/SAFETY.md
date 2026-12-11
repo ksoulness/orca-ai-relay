@@ -29,6 +29,7 @@ names rather than something the relay is free to choose.
 | 18 | A shipped page read is public DOM knowledge | `templates/gemini-dom.read.js` names element names, `data-test-id` values, aria labels and a URL shape only; it reads no cookie, token, storage key, websocket or internal API |
 | 19 | A status notice is never an answer | a `quota_blocked` request hands back `replies/<id>.status.txt` and marks `delivery.payload = status`; the answer file stays empty, and `-Mode status` prints `notified=` instead of `delivered=` |
 | 20 | A limit card cannot close a request on its own | the shipped classifier reads one answer only, and `Resolve-TrackingQuota` accepts it only when that answer belongs to this request's own anchored turn; an unplaceable or other-turn card is recorded as unconfirmed and closes nothing |
+| 21 | A refusal is routed once, and cleaned up only when settled | the status notice is attempted once per request and never re-sent; the automation is removed in the same tick only after a confirmed notice or an origin that has no confirmable reply call, otherwise the cleanup is held until the documented deadline and released by `status_handback_expired` |
 
 ## What the bot must never do
 

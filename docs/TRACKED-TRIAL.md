@@ -738,8 +738,28 @@ The request is closed. Ask again once the limit has cleared, as a new request.
 It is deliberately not an answer, and the record says so in three places: the
 notice lives in `replies/<id>.status.txt` and never in the answer file,
 `delivery.payload` is `status`, and `-Mode status` prints `notified=` instead of
-`delivered=`. A failed handback is `uncertain` and is never re-sent
-automatically, exactly like a failed answer handback.
+`delivered=`.
+
+### Route once, and clean up only when that is settled
+
+The notice is attempted **once per request** and is never re-sent — a second copy
+arriving in someone's chat is worse than a notice that has to be read from the
+store. That creates an ordering rule for the cleanup:
+
+- a **confirmed** notice (or an origin with no machine-confirmable reply call at
+  all, where the local file *is* the delivery) is followed by the automation's
+  removal in the same tick;
+- an **unconfirmed** notice is recorded as `delivery.uncertain`, and the cleanup is
+  **held**: `delivery.holdReason = awaiting_status_confirmation` and
+  `delivery.holdUntil` the documented deadline, which `-Mode status` prints. The
+  automation stays, its precheck keeps the ticks alive, and each tick does nothing
+  but hold. When the deadline passes, the tick records one
+  `status_handback_expired` event and removes the automation: that deadline is the
+  **explicit safe timeout**, and it is the only thing other than a confirmed
+  handback that may end the loop.
+
+So a quota close can never be silently swept away on the strength of a failed
+call, and it can never repeat itself while waiting to be swept.
 
 There is no `-Late` recovery read for `quota_blocked`, and that is on purpose:
 the constraint is on the turn the page refused, not on the clock, so there is no
@@ -1036,7 +1056,7 @@ that produced it.)*
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-132 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
+134 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
 block-to-line reconstruction, the native-summary completion path, the
 bare-selector composer, the store lock, the tick heartbeat and its three stall
 verdicts, the single-attempt send verdicts, a 40k-character three-bubble handback,
@@ -1119,13 +1139,16 @@ automation id from that run appears in this repository.)
    setting, but it means the chat gets a message every minute, so the default is
    silence and an answer with a chat origin is kept in the local answer file
    until someone reads it.
-7. The Gemini adapter's own selectors on a live page. They are tiered, they are
-   exercised against a stand-in DOM, and `-Mode preflight` measures them on the
-   real page read-only — but this pass deliberately sent no question to that
-   page, so the adapter's `streaming`/`complete` pair and its user-turn selector
-   are unmeasured until an operator runs the preflight and then one live request.
-   Nothing in the adapter falls back to a guess if a tier misses: a page it
-   cannot read reports `RLY444` at preflight, or simply never completes.
+7. The Gemini adapter's `streaming`/`complete` pair *during generation*. One
+   read-only preflight on the real signed-in conversation has now measured the
+   idle half of it: every tier-1 selector matched with nothing degraded, answers
+   were paired with their user turns, and the page reported
+   `complete=True, streaming=False, pageSignal=True`. What remains unmeasured is
+   the active half — that a stop control appears while the page is generating,
+   and disappears when it stops — because that needs one live question, which
+   this pass deliberately did not send. Nothing in the adapter falls back to a
+   guess if a tier misses: a page it cannot read reports `RLY444` at preflight,
+   or simply never completes.
 8. The limit-card classifier against a live page. Its rules come from a measured
    observation of one page (a card in the newest assistant turn, after a
    confirmed send, with no model answer), and it is exercised against a stand-in

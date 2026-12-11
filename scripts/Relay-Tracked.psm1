@@ -906,6 +906,11 @@ function New-TrackingRecord {
             # What was handed back: a verbatim answer, or a status notice about a
             # page that refused to produce one.
             payload     = ''
+            # A status notice that could not be confirmed is never re-sent, so the
+            # cleanup waits for the documented deadline instead of removing the
+            # rule the moment the handback failed.
+            holdReason  = ''
+            holdUntil   = ''
         }
         automation              = [pscustomobject]@{
             id                = ''
@@ -2280,7 +2285,16 @@ function Send-TrackedStatusNotice {
     Set-TrackedPath -Record $Record -Path 'delivery.method' -Value $plan.method
     Set-TrackedPath -Record $Record -Path 'delivery.verifiable' -Value ([bool]$plan.verifiable)
 
-    $outcome = [pscustomobject]@{ method = $plan.method; delivered = $false; uncertain = $false; note = '' }
+    $outcome = [pscustomobject]@{
+        method     = $plan.method
+        delivered  = $false
+        uncertain  = $false
+        # Whether this origin has a reply call a script can confirm at all. A
+        # chat or stdout origin does not: the notice is simply kept in its file,
+        # which is exactly what an answer does there too.
+        hasChannel = (@($plan.argvTemplate).Count -gt 0)
+        note       = ''
+    }
     if (@($plan.argvTemplate).Count -eq 0) {
         Set-TrackedPath -Record $Record -Path 'delivery.deliveredAt' -Value $Now.ToString('o')
         $outcome.note = ('the status notice is in the local reply file ({0}); this origin has no machine-confirmable reply call, so nothing was posted' -f $path)
@@ -2376,6 +2390,35 @@ function Invoke-TrackingTick {
         $terminal = $script:TrackingTerminalStates -contains $state
 
         if ($terminal -and -not ($state -eq 'timed_out' -and $Late)) {
+            # A quota close can be finished while its status notice is still
+            # unconfirmed. The notice is never re-sent (one route per request), so
+            # this branch holds the cleanup instead of removing the rule at once:
+            # only a confirmed notice or the documented deadline may end it, and
+            # the deadline is the explicit safe timeout that does.
+            $noticePending = ([string](Get-TrackedPath $record 'delivery.payload') -eq 'status') -and
+                [bool](Get-TrackedPath $record 'delivery.uncertain') -and
+                -not [bool](Get-TrackedPath $record 'delivery.confirmed')
+            if ($noticePending) {
+                $holdUntil = ConvertTo-TrackingTime (Get-RelayField $record 'lateGraceUntil')
+                Set-TrackedPath -Record $record -Path 'delivery.holdReason' -Value 'awaiting_status_confirmation'
+                if ($null -ne $holdUntil) {
+                    Set-TrackedPath -Record $record -Path 'delivery.holdUntil' -Value $holdUntil.ToString('o')
+                }
+                if ($null -ne $holdUntil -and $Now -le $holdUntil) {
+                    $actions.Add('hold-until-safe-timeout')
+                    $result.note = ("the status notice was not confirmed, so it is not re-sent; the temporary automation and this record are held until {0} (the documented safe timeout)" -f $holdUntil.ToString('o'))
+                    $saved = $true
+                    [void](Complete-TrackingTick -Record $record -Before $before -Now $Now -Config $Config -Result $result)
+                    $result.actions = @($actions.ToArray())
+                    $results.Add([pscustomobject]$result)
+                    continue
+                }
+                # The safe timeout is what closes the loop: the notice stays on
+                # disk for a human, and the automation is removed now.
+                Add-TrackingEvent -Record $record -Code 'status_handback_expired' -Detail 'the status notice was never confirmed and the deadline passed; the notice stays in the local reply file and the automation is removed now' -Now $Now
+                $actions.Add('status-handback-expired')
+                $saved = $true
+            }
             # Housekeeping only: an automation left behind is retried here.
             $removalDone = [bool](Get-TrackedPath $record 'automation.removalConfirmed')
             $automationId = [string](Get-TrackedPath $record 'automation.id')
@@ -2613,7 +2656,22 @@ function Invoke-TrackingTick {
                 $result.note = $handback.note
                 $actions.Add('status-handback')
                 $saved = $true
-                if ($Execute) {
+                # Cleanup happens after a confirmed notice, or after the safe
+                # timeout recorded below. An unconfirmed handback is not re-sent
+                # (one route per request), so the automation is held instead of
+                # being removed the moment the call failed: something has to keep
+                # the record watched until the deadline decides.
+                $settled = [bool]$handback.delivered -or (-not $handback.hasChannel)
+                if (-not $Execute) {
+                    $actions.Add('remove-automation')
+                }
+                elseif (-not $settled) {
+                    Set-TrackedPath -Record $record -Path 'delivery.holdReason' -Value 'awaiting_status_confirmation'
+                    Set-TrackedPath -Record $record -Path 'delivery.holdUntil' -Value ([string](Get-RelayField $record 'lateGraceUntil'))
+                    $actions.Add('hold-until-safe-timeout')
+                    $result.note = $result.note + '; the notice is unconfirmed, so the temporary automation is held until the documented deadline instead of being removed now'
+                }
+                else {
                     $automationId = [string](Get-TrackedPath $record 'automation.id')
                     if ($automationId -and -not [bool](Get-TrackedPath $record 'automation.removalConfirmed')) {
                         try {
@@ -2632,9 +2690,6 @@ function Invoke-TrackingTick {
                         $actions.Add('remove-automation')
                         $saved = $true
                     }
-                }
-                else {
-                    $actions.Add('remove-automation')
                 }
                 [void](Complete-TrackingTick -Record $record -Before $before -Now $Now -Config $Config -Result $result)
                 $result.actions = @($actions.ToArray())
@@ -3077,6 +3132,10 @@ function Get-TrackingStatus {
                 quotaScope  = [string](Get-TrackedPath $record 'quota.scope')
                 statusPath  = [string](Get-TrackedPath $record 'replies.statusPath')
                 payload     = [string](Get-TrackedPath $record 'delivery.payload')
+                # A held cleanup: the notice was never confirmed, so the deadline
+                # is what releases it.
+                holdReason  = [string](Get-TrackedPath $record 'delivery.holdReason')
+                holdUntil   = [string](Get-TrackedPath $record 'delivery.holdUntil')
                 # Scheduled-run observability: when a tick last arrived, and
                 # whether the record has stopped moving.
                 tickCount   = [int](Get-RelayField $ticks 'count')

@@ -2445,6 +2445,70 @@ Test-Case 'quota: a closed request frees the conversation for the next question'
     Assert-Equal 'sent' $second.state 'a second question is accepted in the same conversation'
 }
 
+Test-Case 'quota: an old card pointing at another turn is never attributed to this request' {
+    # Both cards on the page, and the classifier reports the OLD one: the module
+    # must refuse it, because that answer belongs to a different user turn.
+    $dir = New-TempDir
+    $started = New-AgyStartedRequest -StorePath $dir -Action 'send_rejected'
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @('an older answer', 'the turn the page refused') -AnswerTurns @(7, 0))
+    $script:Tracked.pageIndex = 0
+    $script:Tracked.quotaPages = @('{"present":true,"kind":"third_party_usage_limit","model":"synthetic-model-old","resetIn":"9 days","index":0,"answers":2,"scope":"newest_answer"}')
+    $script:Tracked.quotaIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $started.fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'sent' $tick.state 'an old card never closes a live request'
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-True $record.quota.present
+    Assert-False $record.quota.confirmed
+    Assert-Equal 'another_turn' $record.quota.scope
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'quota: an unconfirmed status notice holds the cleanup until the safe timeout' {
+    # "Route once, close and remove only after a confirmed handback or an explicit
+    # safe timeout": the notice is attempted exactly once, the rule is held, and
+    # only the deadline releases it.
+    $dir = New-TempDir
+    $started = New-AgyStartedRequest -StorePath $dir -Action 'send_rejected'
+    $started.fake = New-TrackedFake -TabsFixture 'tabs-agy.json' `
+        -Pages @((Get-FixtureText 'agy-page-model.json')) `
+        -QuotaPages @((Get-FixtureText 'agy-quota-signal.json')) `
+        -ReplyFails
+    $automationId = 'aaaaaaaa-0000-4000-8000-0000000000a2'
+    [void](Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{ 'automation.id' = $automationId })
+    $script:Tracked.automations = @($automationId)
+    $script:Tracked.automationNames[$automationId] = 'relay'
+
+    $first = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $started.fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'quota_blocked' $first.state
+    Assert-Contains $first.note 'held until'
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-True $record.delivery.uncertain 'the handback is recorded as unconfirmed'
+    Assert-Equal 'awaiting_status_confirmation' $record.delivery.holdReason
+    Assert-True ($record.delivery.holdUntil -ne '') 'the deadline that will release it is recorded'
+    Assert-False $record.automation.removalConfirmed 'nothing is removed yet'
+    Assert-Equal 1 @($script:Tracked.automations).Count 'the automation is still there'
+
+    # A second and third tick inside the window: still one notice attempt, which
+    # is what "route once" means.
+    foreach ($minute in 2..3) {
+        $held = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $started.fake -Execute -Now ([datetime]("2031-01-01T00:0{0}:00Z" -f $minute)))[0]
+        Assert-Equal 'quota_blocked' $held.state
+        Assert-Contains $held.note 'held until'
+    }
+    Assert-Equal 1 (Get-TrackedCalls 'orchestration reply').Count 'the notice is never re-sent'
+    Assert-Equal 1 @($script:Tracked.automations).Count 'and the rule is still held'
+
+    # Past the deadline: the safe timeout releases it, and the record says why.
+    $expired = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $started.fake -Execute -Now ([datetime]'2031-01-01T00:30:00Z'))[0]
+    $after = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-True $after.automation.removalConfirmed 'the deadline removed the automation'
+    Assert-Equal 0 @($script:Tracked.automations).Count
+    Assert-Equal 1 (@($after.events | Where-Object { $_.code -eq 'status_handback_expired' }).Count) 'the expiry is recorded once'
+    Assert-Contains $expired.note 'removed'
+    Assert-Equal 1 (Get-TrackedCalls 'orchestration reply').Count 'still exactly one attempt, ever'
+    Assert-True (Test-Path -LiteralPath $after.replies.statusPath) 'and the notice is still on disk for a human'
+}
+
 Test-Case 'classifier: its own behaviour test passes against a stand-in DOM' {
     $template = Join-Path $repoRoot 'templates/agy-quota.read.js'
     $test = Join-Path $repoRoot 'tests/agy-quota.test.js'
