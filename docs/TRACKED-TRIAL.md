@@ -704,7 +704,7 @@ Configuration is opt-in per destination, and it is refused rather than guessed:
 | --- | --- |
 | `classifier` | a shipped classifier; this repository ships `agy-quota-card`, and any other name is refused (`RLY403`) |
 | `answerSelector` | **required**: the CSS selector of one assistant answer bubble on that page. The classifier reads only the newest match; without a selector it refuses to run rather than scan the conversation |
-| `bannerSelector` | optional: a page-level banner, consulted **only** after a card matched inside our own answer, and only to fill in a model or a reset window the card left out |
+| `bannerSelector` | optional: a page-level banner, consulted **only** after a card matched inside our own answer, and only to fill in a model or a reset the card left out — its absolute reset is preferred over the card's frozen countdown, and its accessible names are where a live page puts its actual model |
 | `action` | `report` (default) or `send_rejected` |
 
 `report` records what the page said, replaces the waiting reason with
@@ -717,6 +717,37 @@ Both capture what the page chose to state, and never its text: `quota.kind`,
 model and the reset window are length-capped and dropped entirely if they look
 like an address or a link, so a captured field can never smuggle page content
 into the store.
+
+### A frozen countdown is not a clock, and a finished card is not a forecast
+
+Two things a live read-only preflight of this path taught, both of which are now
+rules rather than hopes.
+
+**The relative window is stale by construction.** `Resets in 3 hours` is text the
+page wrote at the moment it refused the turn. Nothing rewrites it, so on a page
+that has been open for a while it can be hours out of date. So the classifier
+reports it as `resetIn` with `resetBasis = relative`, and everything downstream
+says *what the page said then* rather than *what is left now*: `-Mode status`
+prints `card said 'resets in 3 hours' at the error time (not time left now)`, and
+the status notice says the same in its own words. When the page also states a
+real clock time next to a reset label, that wins: `resetAt` with
+`resetBasis = absolute`, and it is the only form presented as a time. An
+unrelated timestamp on the page — an error time, say — is never taken for a
+reset; the label has to be there.
+
+**The model comes from the accessible name when the page has one.** A live page
+carried its actual model in a button's accessible name
+(`Select model, current: …`) rather than in the card's text, so the classifier
+prefers an `aria-label` naming a model and only then a labelled `Model:` field.
+If neither is there, the model is reported as unknown — never guessed — and
+nothing here ever changes which model the page is using.
+
+**A preflight is an observation, not a forecast.** The preflight's warning used
+to read "a request started now would be closed as quota_blocked", which a card
+sitting in a *finished* turn cannot support: that card says the page refused that
+turn, not that it will refuse the next one. It now says `observed now:` and names
+the page's own reading, and the predictive half is gone. The same restraint is
+why a tick acts on a card only after tying it to its own anchored turn.
 
 ### The status notice: an answer that says there is no answer
 
@@ -1056,7 +1087,7 @@ that produced it.)*
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-134 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
+136 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
 block-to-line reconstruction, the native-summary completion path, the
 bare-selector composer, the store lock, the tick heartbeat and its three stall
 verdicts, the single-attempt send verdicts, a 40k-character three-bubble handback,

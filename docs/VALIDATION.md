@@ -490,10 +490,10 @@ How it was verified, on this machine, PowerShell 7.7.1:
 
 | check | result |
 | --- | --- |
-| `pwsh -NoProfile -File tests/Run-Tracked-Tests.ps1` | 134 passed, 0 failed (was 111 before this pass; the new cases are the heartbeat, the three stall reasons, the once-per-episode report, the send verdicts, the 40k-character three-bubble handback, the adapter config shape, the preflight's read-only guarantees, its empty-page refusal, the adapter's hygiene checks, and ten limit-card cases including the once-only notice with its held cleanup and safe-timeout release) |
+| `pwsh -NoProfile -File tests/Run-Tracked-Tests.ps1` | 136 passed, 0 failed (was 111 before this pass; the new cases are the heartbeat, the three stall reasons, the once-per-episode report, the send verdicts, the 40k-character three-bubble handback, the adapter config shape, the preflight's read-only guarantees, its empty-page refusal, the adapter's hygiene checks, and twelve limit-card cases including the once-only notice with its held cleanup and safe-timeout release, plus the observed-not-forecast warning and the absolute-over-relative reset) |
 | `pwsh -NoProfile -File tests/Run-Tests.ps1` | 58 passed, 0 failed (the raw path is untouched) |
 | `node tests/gemini-dom.test.js` | 17 passed, 0 failed (turns/answers pairing, reasoning exclusion, the completion signal's three states, off-screen line rebuilding, tier degradation, the send hint, and that the adapter reads no cookie, storage, websocket or internal API) |
-| `node tests/agy-quota.test.js` | 12 passed, 0 failed (a card in the newest answer; an older card invisible; an old card beside the current one, where only the current facts come back; prose that mentions a limit; a card without the error label; the right words with no card role; an answer-length blob; no answer container; an unsubstituted selector; banner corroboration only after a match; no card text returned; DOM-only hygiene) |
+| `node tests/agy-quota.test.js` | 18 passed, 0 failed (a card in the newest answer; an older card invisible; an old card beside the current one, where only the current facts come back; prose that mentions a limit; a card without the error label; the right words with no card role; an answer-length blob; no answer container; an unsubstituted selector; banner corroboration only after a match; a frozen countdown labelled `relative`; an absolute banner stamp winning over it; a date-and-time stamp; an unrelated timestamp refused as a reset; the model read from the page's accessible name; an address-shaped accessible name dropped; no card text returned; DOM-only hygiene) |
 | `node tests/gemini-dom.test.js` equivalence case | the adapter's line-boundary rule returns exactly what `templates/page-text.js` returns on the same stand-in DOM, so the duplicated rule cannot drift unnoticed |
 | preflight guard | the fake-invoker preflight issues no `fill`, `keypress`, `click`, `automations` or reply call, and creates no `state.json` |
 | stall guard | a 5-tick silent run leaves the record `sent`, delivers nothing and logs exactly one `tick_stalled` event |
@@ -539,6 +539,26 @@ operator's decision. The live `send` slot matched nothing at tier 1-3 on this
 page, so the adapter's "send control is disabled under text" hint is inactive
 there; submission for that destination is the configured `send.key`, not a
 button.
+
+## The limit-card path, measured live (read-only)
+
+A separate live read-only preflight bound the limit-card classifier to a page
+whose own assistant refuses a turn, in an isolated config, and returned
+`page_limit` with `third_party_usage_limit`, `readOnly = true` and no store
+written. It also exposed three things that no offline test could have:
+
+- the card's `Resets in …` is text frozen at the moment of the error, while the
+  page's own banner carries an absolute reset — hence `resetAt` / `resetBasis`,
+  and the rule that a relative window is never presented as the time left;
+- the page states its actual model in a button's accessible name, not in the
+  card's text — hence the accessible-name-first model capture;
+- a preflight warning that predicted "a request started now would be closed" was
+  wrong to predict anything from a card in a finished turn — hence the
+  `observed now:` wording and the removal of the forecast.
+
+Those three are now covered by offline cases (see the two tables above); the live
+run itself remains the operator's, and this pass neither repeated it nor touched
+that page.
 
 ## Provenance
 

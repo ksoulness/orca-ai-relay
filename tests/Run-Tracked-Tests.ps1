@@ -2509,6 +2509,60 @@ Test-Case 'quota: an unconfirmed status notice holds the cleanup until the safe 
     Assert-True (Test-Path -LiteralPath $after.replies.statusPath) 'and the notice is still on disk for a human'
 }
 
+Test-Case 'quota: an observed card is reported as observed, never as a forecast about a new request' {
+    # Live pitfall: the preflight warning used to say "a request started now would
+    # be closed as quota_blocked", which is a prediction a historical card cannot
+    # support. It now reports only what the page reads at the moment of the read.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-AgyConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -TabsFixture 'tabs-agy.json' `
+        -Pages @((Get-FixtureText 'agy-page-model.json')) `
+        -QuotaPages @((Get-FixtureText 'agy-quota-signal.json'))
+    $result = Test-TrackingAdapterPreflight -Config $cfg -Destination 'AGY' -Orca $fake
+    Assert-Equal 'page_limit' $result.verdict
+    $warnings = $result.warnings -join ' | '
+    Assert-Contains $warnings 'observed now'
+    Assert-Contains $warnings 'not a forecast'
+    Assert-False ($warnings.Contains('would be closed')) 'no prediction about a future request'
+    Assert-False ($warnings.Contains('would keep waiting')) 'and none in report mode either'
+    Assert-Equal 'relative' $result.quota.resetBasis
+}
+
+Test-Case 'quota: an absolute reset is preferred, and a frozen countdown is never the time left' {
+    $dir = New-TempDir
+    $started = New-AgyStartedRequest -StorePath $dir -Action 'report'
+    # The page states an absolute reset next to the card's frozen countdown.
+    $script:Tracked.quotaPages = @('{"present":true,"kind":"third_party_usage_limit","model":"synthetic-model-two","resetIn":"3 hours","resetAt":"2031-01-01 14:30","resetBasis":"absolute","index":1,"answers":2,"scope":"newest_answer"}')
+    $script:Tracked.quotaIndex = 0
+    $script:Tracked.pages = @((Get-FixtureText 'agy-page-model.json'))
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $started.fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'sent' $tick.state
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 'absolute' $record.quota.resetBasis
+    Assert-Equal '2031-01-01 14:30' $record.quota.resetAt
+    Assert-Equal 'synthetic-model-two' $record.quota.model
+    $status = @(Get-TrackingStatus -Config $started.config -StorePath $dir)[0]
+    Assert-Equal 'absolute' $status.quotaResetBasis
+    Assert-Equal '2031-01-01 14:30' $status.quotaResetAt
+
+    # And the notice says when it resets, not how long is left.
+    $notice = New-TrackingStatusNotice -Record $record -Quota $record.quota
+    Assert-Contains $notice 'resets at 2031-01-01 14:30'
+    Assert-False ($notice.Contains('resets in')) 'no countdown is claimed as current'
+
+    # With only the card's frozen wording, the notice says exactly that.
+    $relative = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    [void](Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{
+            'quota.resetAt'    = ''
+            'quota.resetBasis' = 'relative'
+        })
+    $relative = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $relativeNotice = New-TrackingStatusNotice -Record $relative -Quota $relative.quota
+    Assert-Contains $relativeNotice 'at the moment the page refused'
+    Assert-Contains $relativeNotice 'not the time remaining now'
+}
+
 Test-Case 'classifier: its own behaviour test passes against a stand-in DOM' {
     $template = Join-Path $repoRoot 'templates/agy-quota.read.js'
     $test = Join-Path $repoRoot 'tests/agy-quota.test.js'

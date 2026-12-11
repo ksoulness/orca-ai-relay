@@ -105,6 +105,7 @@ function readQuota(documentLike, answerSelector, bannerSelector) {
 // --------------------------------------------------------- page shapes ------
 
 const CARD_TEXT = 'Error\nYou reached your 5-hour third-party usage limit\nResets in 3 hours\nModel: synthetic-model-one';
+const CARD_TEXT_NO_MODEL = 'Error\nYou reached your 5-hour third-party usage limit\nResets in 3 hours';
 
 function answerTurn(options = {}) {
     const turn = element('div', { classes: ['answer'] });
@@ -241,6 +242,58 @@ check('privacy: no card text is returned, and a captured field is dropped when i
     assertTrue(serialised.indexOf('5-hour') < 0, 'the card text is not returned');
     assertEqual('', quota.model, 'an address-shaped field is dropped');
     assertEqual('3 hours', quota.resetIn, 'the rest is kept');
+});
+
+check('reset: a frozen relative countdown is reported as relative, never as the time left', () => {
+    // The card's own "Resets in 3 hours" is text from the moment the error
+    // appeared. It may be hours old on a page nobody has reloaded.
+    const quota = readQuota(makeDocument([answerTurn({ cardText: CARD_TEXT_NO_MODEL })]), '.answer', '');
+    assertEqual('3 hours', quota.resetIn, 'the card text is reported');
+    assertEqual('', quota.resetAt, 'no absolute stamp was invented');
+    assertEqual('relative', quota.resetBasis, 'and it is labelled as relative');
+});
+
+check('reset: an absolute stamp from the banner wins over the frozen countdown', () => {
+    const doc = makeDocument([
+        answerTurn({ cardText: CARD_TEXT_NO_MODEL }),
+        banner('Resets at 14:30'),
+    ]);
+    const quota = readQuota(doc, '.answer', '.banner');
+    assertEqual('14:30', quota.resetAt, 'the absolute stamp');
+    assertEqual('absolute', quota.resetBasis, 'absolute wins');
+    assertEqual('3 hours', quota.resetIn, 'the frozen wording is still reported as what it is');
+});
+
+check('reset: a date and a time come back as one absolute stamp', () => {
+    const doc = makeDocument([answerTurn({ cardText: CARD_TEXT_NO_MODEL }), banner('Limit reached. Resets on 2026-12-12 at 09:05')]);
+    const quota = readQuota(doc, '.answer', '.banner');
+    assertEqual('2026-12-12 at 09:05', quota.resetAt, 'date and time together');
+    assertEqual('absolute', quota.resetBasis, 'basis');
+});
+
+check('reset: an unrelated timestamp on the page is not a reset', () => {
+    // An error time is not a reset time. Only a reset label followed by a clock
+    // time may be reported as the absolute one.
+    const doc = makeDocument([answerTurn({ cardText: CARD_TEXT_NO_MODEL }), banner('Error at 2026-12-11T08:12:00Z')]);
+    const quota = readQuota(doc, '.answer', '.banner');
+    assertEqual('', quota.resetAt, 'no reset stamp');
+    assertEqual('relative', quota.resetBasis, 'so the card wording is the only reset information');
+});
+
+check('model: the model comes from the page accessible name when it has one', () => {
+    const bannerEl = element('div', { classes: ['banner'] }, { role: 'status' });
+    append(bannerEl, element('button', { innerText: 'synthetic-model-two' }, { 'aria-label': 'Select model, current: synthetic-model-two' }));
+    const doc = makeDocument([answerTurn({ cardText: CARD_TEXT_NO_MODEL }), bannerEl]);
+    const quota = readQuota(doc, '.answer', '.banner');
+    assertEqual('synthetic-model-two', quota.model, 'from the accessible name, not guessed');
+});
+
+check('model: an accessible name carrying an address is dropped, and unknown stays unknown', () => {
+    const bannerEl = element('div', { classes: ['banner'] }, { role: 'status' });
+    append(bannerEl, element('button', { innerText: 'x' }, { 'aria-label': 'Select model, current: name@handle' }));
+    const doc = makeDocument([answerTurn({ cardText: CARD_TEXT_NO_MODEL }), bannerEl]);
+    const quota = readQuota(doc, '.answer', '.banner');
+    assertEqual('', quota.model, 'dropped rather than reported');
 });
 
 check('hygiene: the classifier reads the DOM only', () => {

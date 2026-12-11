@@ -239,6 +239,14 @@ a second question, and the trial would treat it as somebody else's turn. The
 closed request keeps its record and its status notice; nothing is scheduled and
 nothing is retried.
 
+Read the reset line carefully. `resets at <stamp>` is a clock time the page
+stated next to a reset label. `card said 'resets in 3 hours' at the error time`
+is the page's own countdown, frozen into the text when it refused the turn: it
+may be hours out of date on a page that has been open a while, so treat it as
+approximate and prefer the absolute form when the page gives one. `model=…` comes
+from the page's own accessible name when it has one, and `model=-` means the page
+did not say — it is never guessed, and nothing here changes the model.
+
 If `scope` is not `own_turn`, the card was seen but could not be tied to your
 request's turn (usually because that page does not report which user turn each
 answer belongs to). Nothing was closed on it, and the request kept waiting.

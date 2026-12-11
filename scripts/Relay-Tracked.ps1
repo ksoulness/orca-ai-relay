@@ -196,7 +196,12 @@ try {
                         $quotaFacts = New-Object System.Collections.Generic.List[string]
                         $quotaFacts.Add(("kind={0}" -f $(if ($item.quotaKind) { $item.quotaKind } else { 'unknown' })))
                         if ($item.quotaModel) { $quotaFacts.Add(("model={0}" -f $item.quotaModel)) }
-                        if ($item.quotaResetIn) { $quotaFacts.Add(("resets in={0}" -f $item.quotaResetIn)) }
+                        if ($item.quotaResetAt) { $quotaFacts.Add(("resets at={0}" -f $item.quotaResetAt)) }
+                        elseif ($item.quotaResetIn) {
+                            # The card's countdown is frozen text from the error time,
+                            # so it is printed as such, never as time left.
+                            $quotaFacts.Add(("card said 'resets in {0}' at the error time (not time left now)" -f $item.quotaResetIn))
+                        }
                         $quotaFacts.Add(("scope={0}" -f $(if ($item.quotaScope) { $item.quotaScope } else { 'unknown' })))
                         Write-Output ("    page limit: {0}" -f ($quotaFacts -join '  '))
                     }
@@ -232,11 +237,12 @@ try {
                     $(if ($null -eq $result.streaming) { 'unknown' } else { $result.streaming }),
                     $result.sendStatus)
                 if ($null -ne $result.quota) {
-                    Write-Output ("limit card:    configured ({0}); present={1} kind={2} model={3} resets in={4}" -f `
+                    Write-Output ("limit card:    configured ({0}); present={1} kind={2} model={3} reset={4} (basis {5})" -f `
                         $result.quota.action, $result.quota.present,
                         $(if ($result.quota.kind) { $result.quota.kind } else { '-' }),
                         $(if ($result.quota.model) { $result.quota.model } else { '-' }),
-                        $(if ($result.quota.resetIn) { $result.quota.resetIn } else { '-' }))
+                        $(if ($result.quota.resetAt) { $result.quota.resetAt } elseif ($result.quota.resetIn) { $result.quota.resetIn } else { '-' }),
+                        $(if ($result.quota.resetBasis) { $result.quota.resetBasis } else { 'none' }))
                 }
                 if ($result.warnings.Count -gt 0) {
                     foreach ($warning in $result.warnings) { Write-Output ("warning:       " + $warning) }

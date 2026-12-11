@@ -472,7 +472,16 @@ function Test-TrackingStall {
         $kind = [string](Get-TrackedPath $Record 'quota.kind')
         $detail.Add(("the page answered this request with a limit card ({0})" -f $(if ($kind) { $kind } else { 'kind not captured' })))
         if ([string](Get-TrackedPath $Record 'quota.model')) { $detail.Add(("model: {0}" -f [string](Get-TrackedPath $Record 'quota.model'))) }
-        if ([string](Get-TrackedPath $Record 'quota.resetIn')) { $detail.Add(("resets in {0}" -f [string](Get-TrackedPath $Record 'quota.resetIn'))) }
+        $resetAt = [string](Get-TrackedPath $Record 'quota.resetAt')
+        $resetIn = [string](Get-TrackedPath $Record 'quota.resetIn')
+        if ($resetAt) {
+            $detail.Add(("resets at {0}" -f $resetAt))
+        }
+        elseif ($resetIn) {
+            # The card's own countdown is text frozen when the error appeared, so it
+            # is reported as what it is and never as the time left now.
+            $detail.Add(("the card said it resets in {0}, which is a countdown frozen at the error time, not the time left now" -f $resetIn))
+        }
         if (-not [bool](Get-TrackedPath $Record 'quota.confirmed')) {
             $detail.Add('the card could not be tied to this request''s own turn, so nothing was closed on it')
         }
@@ -941,6 +950,8 @@ function New-TrackingRecord {
             kind      = ''
             model     = ''
             resetIn   = ''
+            resetAt   = ''
+            resetBasis = ''
             scope     = ''
             at        = ''
             seenTicks = 0
@@ -1080,11 +1091,21 @@ function ConvertTo-TrackingQuotaSignal {
     [void][int]::TryParse([string](Get-RelayField $doc 'index'), [ref]$index)
     $answers = 0
     [void][int]::TryParse([string](Get-RelayField $doc 'answers'), [ref]$answers)
+    # `absolute` only when the page stated a clock time next to a reset label;
+    # `relative` is the card's frozen countdown and is never presented as the
+    # time left now; anything else means the page said nothing usable.
+    $basis = [string](Get-RelayField $doc 'resetBasis')
+    if ($basis -notin @('absolute', 'relative')) { $basis = '' }
+    $resetAt = ConvertTo-TrackingQuotaField -Value (Get-RelayField $doc 'resetAt')
+    if ($resetAt -ne '' -and $basis -eq '') { $basis = 'absolute' }
+    if ($resetAt -eq '' -and $basis -eq 'absolute') { $basis = '' }
     return [pscustomobject]@{
         present = [bool](Get-RelayField $doc 'present')
         kind    = ConvertTo-TrackingQuotaField -Value (Get-RelayField $doc 'kind')
         model   = ConvertTo-TrackingQuotaField -Value (Get-RelayField $doc 'model')
         resetIn = ConvertTo-TrackingQuotaField -Value (Get-RelayField $doc 'resetIn')
+        resetAt = $resetAt
+        resetBasis = $basis
         index   = $index
         answers = $answers
         scope   = [string](Get-RelayField $doc 'scope')
@@ -1129,6 +1150,8 @@ function Resolve-TrackingQuota {
         kind      = ''
         model     = ''
         resetIn   = ''
+        resetAt   = ''
+        resetBasis = ''
         index     = -1
         answers   = 0
         scope     = ''
@@ -1142,6 +1165,8 @@ function Resolve-TrackingQuota {
     $resolution.kind = $Signal.kind
     $resolution.model = $Signal.model
     $resolution.resetIn = $Signal.resetIn
+    $resolution.resetAt = $Signal.resetAt
+    $resolution.resetBasis = $Signal.resetBasis
     $resolution.index = $Signal.index
     $resolution.answers = $Signal.answers
 
@@ -2248,7 +2273,15 @@ function New-TrackingStatusNotice {
     $lines.Add(("Relay status for request {0} on {1}: no answer was produced." -f $id, $where))
     $lines.Add(("The page answered this request's question with an explicit limit instead of an answer ({0})." -f $(if ($Quota.kind) { $Quota.kind } else { 'a limit card' })))
     if ($Quota.model) { $lines.Add(("The page named the model in effect: {0}." -f $Quota.model)) }
-    if ($Quota.resetIn) { $lines.Add(("It said the limit resets in {0}." -f $Quota.resetIn)) }
+    if ($Quota.resetAt) {
+        $lines.Add(("It states the limit resets at {0}." -f $Quota.resetAt))
+    }
+    elseif ($Quota.resetIn) {
+        # A relative window in a card is a countdown frozen into the text when the
+        # error appeared. Saying "resets in 3 hours" now would be a claim about the
+        # present that nobody measured, so it is reported as what the page said.
+        $lines.Add(("The card said it resets in {0}; that is the wording at the moment the page refused, not the time remaining now." -f $Quota.resetIn))
+    }
     $lines.Add('Nothing was resent, no other destination was tried, and no automated retry is scheduled.')
     $lines.Add('The request is closed. Ask again once the limit has cleared, as a new request.')
     return ($lines -join "`n")
@@ -2632,6 +2665,8 @@ function Invoke-TrackingTick {
             Set-TrackedPath -Record $record -Path 'quota.kind' -Value ([string]$quotaResolution.kind)
             Set-TrackedPath -Record $record -Path 'quota.model' -Value ([string]$quotaResolution.model)
             Set-TrackedPath -Record $record -Path 'quota.resetIn' -Value ([string]$quotaResolution.resetIn)
+            Set-TrackedPath -Record $record -Path 'quota.resetAt' -Value ([string]$quotaResolution.resetAt)
+            Set-TrackedPath -Record $record -Path 'quota.resetBasis' -Value ([string]$quotaResolution.resetBasis)
             Set-TrackedPath -Record $record -Path 'quota.scope' -Value ([string]$quotaResolution.scope)
             $saved = $true
             if ($quotaResolution.present) {
@@ -3017,10 +3052,13 @@ function Test-TrackingAdapterPreflight {
         $quotaFacts = New-Object System.Collections.Generic.List[string]
         $quotaFacts.Add(("kind {0}" -f $(if ($quotaSignal.kind) { $quotaSignal.kind } else { 'unknown' })))
         if ($quotaSignal.model) { $quotaFacts.Add(("model {0}" -f $quotaSignal.model)) }
-        if ($quotaSignal.resetIn) { $quotaFacts.Add(("resets in {0}" -f $quotaSignal.resetIn)) }
-        $quotaAction = [string](Get-RelayField $quotaConfig 'action')
-        $effect = if ($quotaAction -eq 'send_rejected') { 'a request started now would be closed as quota_blocked and answered with a status notice' } else { 'a request started now would keep waiting and report the card in -Mode status' }
-        $warnings.Add(('the newest answer on this page holds an explicit limit card ({0}): {1}' -f ($quotaFacts -join ', '), $effect))
+        if ($quotaSignal.resetAt) { $quotaFacts.Add(("resets at {0}" -f $quotaSignal.resetAt)) }
+        elseif ($quotaSignal.resetIn) { $quotaFacts.Add(("card wording at the error time: resets in {0}" -f $quotaSignal.resetIn)) }
+        # Deliberately not a prediction. A card sitting in a *finished* turn is an
+        # observation about the page as it is now, and it is not proof about a
+        # future request's own anchored turn - which is exactly why a tick acts on
+        # a card only after it has confirmed the card sits in its own answer.
+        $warnings.Add(('observed now: the newest answer on this page holds an explicit limit card ({0}); this is the page as it reads at the moment of this preflight, not a forecast about a request that has not been sent, and a tick only acts on a card it has tied to its own anchored turn' -f ($quotaFacts -join ', ')))
     }
     elseif ($null -ne $quotaSignal) {
         $warnings.Add(('the limit classifier was run and found no card in the newest answer ({0})' -f $(if ($quotaSignal.reason) { $quotaSignal.reason } else { 'no card' })))
@@ -3060,6 +3098,8 @@ function Test-TrackingAdapterPreflight {
                     kind       = $quotaSignal.kind
                     model      = $quotaSignal.model
                     resetIn    = $quotaSignal.resetIn
+                    resetAt    = $quotaSignal.resetAt
+                    resetBasis = $quotaSignal.resetBasis
                     scope      = 'newest answer only: a request confirms its own turn'
                 } } else { $null })
         slots            = Get-RelayField $diagnostics 'slots'
@@ -3129,6 +3169,8 @@ function Get-TrackingStatus {
                 quotaKind   = [string](Get-TrackedPath $record 'quota.kind')
                 quotaModel  = [string](Get-TrackedPath $record 'quota.model')
                 quotaResetIn = [string](Get-TrackedPath $record 'quota.resetIn')
+                quotaResetAt = [string](Get-TrackedPath $record 'quota.resetAt')
+                quotaResetBasis = [string](Get-TrackedPath $record 'quota.resetBasis')
                 quotaScope  = [string](Get-TrackedPath $record 'quota.scope')
                 statusPath  = [string](Get-TrackedPath $record 'replies.statusPath')
                 payload     = [string](Get-TrackedPath $record 'delivery.payload')
