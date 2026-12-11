@@ -316,6 +316,10 @@ things, one of them by failing:
 
 - a unique user turn carrying the marker, and its answer, were observed on the
   real page, so the marker round trip works outside the fakes;
+- the live request record ended complete: `page_signal_and_marker` (so the page's
+  own completion signal and the marker agreed), an `orchestration reply` handback
+  with a receipt recorded, and an automation removal confirmed absent from the
+  listing — the whole path works when a tick runs;
 - the first **scheduled** run was skipped, because the generated argv said
   `-Precheck` while the entry point only has `-Mode precheck`. That is a real
   skip caused by a non-zero precheck, so Orca's skip-on-non-zero behaviour is now
@@ -330,10 +334,11 @@ things, one of them by failing:
    `Read-TrackingAutomationId` looks for it. The name lookup above is the
    fallback, and it only works if the create really landed, so this is a
    cosmetic unknown rather than a blocker.
-2. That `orca orchestration reply --id <message>` from a scheduled run, with
-   `--from` set to the asking handle, wakes the original chat — help text says a
-   reply returns to its sender by itself, and the receipt is the confirmation
-   this trial relies on. **This is the one remaining end-to-end unknown.**
+2. That `orca orchestration reply --id <message>` issued **by a scheduled run**
+   wakes the original chat. The call itself is now observed working — the live
+   record carries a confirmed receipt — so what is left is only that a scheduled
+   run, rather than a hand-run tick, makes it. **This is the one remaining
+   end-to-end unknown.**
 3. That a *successful* precheck keeps the run: skip-on-failure is observed, the
    continue-on-zero half has not been seen from Orca itself yet.
 4. That `--missed-run-grace-minutes` is needed at all: a one-minute schedule on
