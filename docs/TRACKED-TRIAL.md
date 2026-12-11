@@ -392,17 +392,25 @@ line, so order, tail and completeness can be checked without reading anything
 private. Nothing about the conversations themselves is recorded here: no URLs, no
 page or message ids, no text.
 
-| destination | sent | marker turn | completion | bubbles joined | answer | checks | receipt | automation gone |
+| destination | sent | marker turn | completion | assistant bubbles (counted) | answer | checks | receipt | automation gone |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Dot` | once | confirmed | quiescence | 3 | 131 lines / 2066 chars | first, middle, final | yes | yes |
+| `Dot` | once | confirmed | quiescence | 3, joined (638+753+714) | 131 lines / 2066 chars | first, middle, final | yes | yes |
 | `gpt` | once | confirmed | page signal | 1 | 100 lines / 1028 chars | first, middle, final | yes | yes |
 | `gpt` (heavier retry) | once | confirmed | page signal | 1 | 200 lines / 2529 chars | first, middle, final | yes | yes |
-| `Muse网页` | once | confirmed | page signal | 3 | 100 lines / 1031 chars | first, middle, final | yes | yes |
+| `gpt` (independent trial, other thread) | once | confirmed | page signal | 1 | 180 ordered items / 7354 chars | start, middle, end | yes | yes |
+| `Muse网页` | once | confirmed | page signal | 3, joined (402+412+256) | 100 lines / 1031 chars | first, middle, final | yes | yes |
 | `AGY` | once | confirmed | quiescence | 1 | 100 lines / 1228 chars | first, middle, final | yes | yes |
 | `Claude` | once | confirmed | page signal | 1 | 100 lines / 1177 chars | first, middle, final | yes | yes |
 | `豆包` | once | confirmed | quiescence | 1 | 100 lines / 1422 chars | first, middle, final | yes | yes |
 | `DeepSeek` | once | confirmed | quiescence | 1 | 100 lines / 1034 chars | first, middle, final | yes | yes |
-| `Hark` | once (+1 bounded retry) | confirmed | none — the page refuses the marker | 1 | short refusal, no marker | — | no | yes (abandoned) |
+| `Hark` | once (+1 bounded retry) | confirmed | none — the page refuses the marker | 1 per attempt | short refusal, no marker | — | no | yes (abandoned) |
+
+That bubble column is a physical count of rendered assistant messages per turn,
+not paragraphs. Multi-bubble was only physically observed on `Dot` and
+`Muse网页`; every other page emitted one bubble for the reply, so multi-bubble is
+recorded as **unobserved** there. `Hark` is an explicit **non-pass**: its own
+assistant refused twice to emit the completion line, nothing could be attributed,
+and the test was not retried again with the marker forced.
 
 Seven of eight therefore ran the whole path: resolve, one send, marker turn
 confirmed on the page, scheduled collection, one handback with a receipt, exactly
