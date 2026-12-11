@@ -842,6 +842,33 @@ things about it are deliberate:
   and never as `quota_exceeded`: the terminal verdicts are reserved for signals a
   page can only produce one way.
 
+### Two things a live send taught about the completion pair
+
+Both were measured on a real request, read-only, after one confirmed send:
+
+- **The stop control is localized, and a selector cannot see it.** The page showed
+  an enabled, displayed button reading `停止回答` with no usable `aria-label`, so a
+  selector-only stop slot reported nothing and the page looked idle while it was
+  still answering — `streaming=false, complete=true` on a turn that was mid-flight.
+  So a stop control is now anything visible and enabled that either matches a
+  tier selector *or* carries a stop word in either language
+  (`停止`, `停止回答`, `停止生成`, `中止生成`, `取消生成`, `Stop`, …), checked on the
+  element's own accessible name and then its own text, with a length ceiling so a
+  whole answer can never match. A disabled or hidden one is not a generating
+  state.
+- **A finished answer is not a finished turn.** The same read had one completed
+  old answer with its action bar and a newer question with no answer yet, and it
+  claimed `complete=true` — from the wrong turn. The adapter now reports
+  `pendingTurn` whenever the page's own pairing says the newest user turn has no
+  answer of its own, and then claims no completion at all, while `streaming` keeps
+  reporting what the stop control says. The module refuses completion on
+  `pendingTurn = true` as well (`page_reports_pending_turn`), so the rule holds
+  even if a later page read disagrees about its own signal.
+
+`-Mode preflight` prints both: `page now says: complete=… streaming=…
+pendingTurn=… stopControls=…`, and a pending turn on an answered page is now a
+reading an operator can act on instead of a confident, wrong "complete".
+
 ### `-Mode preflight`: read-only, and before any request exists
 
 ```powershell
@@ -1087,7 +1114,7 @@ that produced it.)*
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-136 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
+138 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
 block-to-line reconstruction, the native-summary completion path, the
 bare-selector composer, the store lock, the tick heartbeat and its three stall
 verdicts, the single-attempt send verdicts, a 40k-character three-bubble handback,
@@ -1170,16 +1197,19 @@ automation id from that run appears in this repository.)
    setting, but it means the chat gets a message every minute, so the default is
    silence and an answer with a chat origin is kept in the local answer file
    until someone reads it.
-7. The Gemini adapter's `streaming`/`complete` pair *during generation*. One
-   read-only preflight on the real signed-in conversation has now measured the
-   idle half of it: every tier-1 selector matched with nothing degraded, answers
-   were paired with their user turns, and the page reported
-   `complete=True, streaming=False, pageSignal=True`. What remains unmeasured is
-   the active half — that a stop control appears while the page is generating,
-   and disappears when it stops — because that needs one live question, which
-   this pass deliberately did not send. Nothing in the adapter falls back to a
-   guess if a tier misses: a page it cannot read reports `RLY444` at preflight,
-   or simply never completes.
+7. The Gemini adapter's `streaming`/`complete` pair *during generation*. Two live
+   reads have now bracketed it: an idle conversation matched every tier-1 selector
+   with nothing degraded, answers paired with their user turns, and
+   `complete=True, streaming=False, pageSignal=True`; and a mid-answer
+   conversation exposed the two rules above — a localized stop control a selector
+   could not see, and a completed old answer standing in for the current turn.
+   Both are now handled and covered offline, but the *newly added* stop-word
+   detection and the `pendingTurn` rule have themselves not yet been observed on
+   that live page by this build. That is a preflight away:
+   `stopControls=1` while it generates and `pendingTurn=True` until the new
+   answer appears are the two readings to look for. Nothing in the adapter falls
+   back to a guess if a tier misses: a page it cannot read reports `RLY444` at
+   preflight, or simply never completes.
 8. The limit-card classifier against a live page. Its rules come from a measured
    observation of one page (a card in the newest assistant turn, after a
    confirmed send, with no model answer), and it is exercised against a stand-in

@@ -105,7 +105,10 @@ function New-PageModel {
         # Structural summary cards the page rendered, each
         # `{ turn, title, lists }`, for a destination that completes on a native
         # summary instead of a marker.
-        [object[]]$SummaryCards = @()
+        [object[]]$SummaryCards = @(),
+        # Optional, and only a page read that can pair turns sets it: the newest
+        # user turn has no answer of its own yet.
+        $PendingTurn = $null
     )
     $doc = [ordered]@{
         turns    = @($Turns)
@@ -118,6 +121,7 @@ function New-PageModel {
     if ($SendStatus -ne 'ok' -or -not [string]::IsNullOrWhiteSpace($SendDetail)) {
         $doc['send'] = [ordered]@{ status = $SendStatus; detail = $SendDetail }
     }
+    if ($null -ne $PendingTurn) { $doc['pendingTurn'] = [bool]$PendingTurn }
     return ($doc | ConvertTo-Json -Depth 8 -Compress)
 }
 
@@ -2635,6 +2639,51 @@ Test-Case 'preflight: a page that matches nothing is a loud stop, not an empty r
     $cfg = Get-TrackingConfig -Path (New-AdapterConfigPath -StorePath $dir)
     $fake = New-TrackedFake -TabsFixture 'tabs-gemini.json' -Pages @('{"turns":[],"answers":[],"send":{"status":"ok","detail":""}}')
     [void](Assert-Fails { Test-TrackingAdapterPreflight -Config $cfg -Destination 'Gemini' -Orca $fake } 'RLY444')
+}
+
+Test-Case 'completion: a page that reports a pending turn is never completed on an older answer' {
+    # Measured live: one finished old answer, a newer question still being
+    # answered, and a page read that claimed completion from the old answer's own
+    # action bar. The page now says which turn is pending, and that stops it.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) `
+            -Answers @("an answer that looks finished`n$($script:FixedMarker)") `
+            -AnswerTurns @(0) -Complete $true -PendingTurn $true)
+    $script:Tracked.pageIndex = 0
+    $pending = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'sent' $pending.state 'nothing completes while the page says the newest turn is unanswered'
+    Assert-Contains $pending.note 'page_reports_pending_turn'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count 'and nothing is handed back'
+
+    # The same answer with nothing pending completes normally, so the guard is
+    # about the page's own pairing and not about the marker.
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) `
+            -Answers @("an answer that looks finished`n$($script:FixedMarker)") `
+            -AnswerTurns @(0) -Complete $true -PendingTurn $false)
+    $script:Tracked.pageIndex = 0
+    $settled = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:02:00Z'))[0]
+    Assert-Equal 'delivered' $settled.state
+}
+
+Test-Case 'preflight: the pending turn and the stop controls it actually shows are reported' {
+    # The two facts a selector-only read missed on the live page: a localized stop
+    # button with no aria-label, and an old answer's completion being mistaken for
+    # the current turn's.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-AdapterConfigPath -StorePath $dir)
+    $page = '{"turns":["a question"],"answers":[],"answerTurns":[],"complete":false,"streaming":true,"pendingTurn":true,"diagnostics":{"slots":{"turns":1,"answers":0,"stop":1},"degraded":[],"turns":1,"answers":0,"paired":0,"stopControls":1,"stopByText":1,"pendingTurn":true}}'
+    $fake = New-TrackedFake -TabsFixture 'tabs-gemini.json' -Pages @($page)
+    $result = Test-TrackingAdapterPreflight -Config $cfg -Destination 'Gemini' -Orca $fake
+    Assert-Equal $true $result.streaming
+    Assert-Equal $true $result.pendingTurn
+    Assert-Equal 1 $result.stopControls
+    Assert-Equal 'ready' $result.verdict 'a page read that matches is not a page-limit verdict'
+    Assert-Equal 0 (Get-TrackedCalls 'fill ').Count
 }
 
 Test-Case 'adapter: the shipped expression is self-contained, public and intercepts nothing' {

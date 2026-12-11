@@ -282,6 +282,73 @@ check('completion: a visible stop control means still generating', () => {
     assertEqual(false, model.complete, 'complete');
 });
 
+check('completion: a localized stop button with no aria-label still means generating', () => {
+    // Measured live: an enabled, displayed button reading 停止回答, no usable
+    // aria-label, and a selector-only stop slot therefore saw nothing.
+    const turn = assistantTurn('partial answer', { withActions: false });
+    append(turn, element('button', { innerText: '停止回答' }));
+    const doc = makeDocument([userTurn('question', { withQueryText: true }), turn]);
+    const model = readPage(doc);
+    assertEqual(true, model.streaming, 'streaming');
+    assertEqual(false, model.complete, 'complete');
+    assertTrue(model.diagnostics.stopControls >= 1, 'the control is counted');
+    assertTrue(model.diagnostics.stopByText >= 1, 'and it was found by its own words');
+});
+
+check('completion: a disabled or hidden localized stop button is not a generating state', () => {
+    const disabled = assistantTurn('finished answer');
+    append(disabled, element('button', { innerText: '停止回答', disabled: true }));
+    const disabledModel = readPage(makeDocument([userTurn('question', { withQueryText: true }), disabled]));
+    assertEqual(false, disabledModel.streaming, 'disabled is not generating');
+    assertEqual(0, disabledModel.diagnostics.stopControls, 'and is not counted');
+
+    const hidden = assistantTurn('finished answer');
+    append(hidden, element('button', { innerText: '停止回答', hidden: true }));
+    const hiddenModel = readPage(makeDocument([userTurn('question', { withQueryText: true }), hidden]));
+    assertEqual(false, hiddenModel.streaming, 'hidden is not generating');
+});
+
+check('pending: a completed old answer never makes the newest turn look complete', () => {
+    // The live failure: one completed old answer with its action bar, a newer
+    // question with no answer yet, and a preflight that read complete=true.
+    const doc = makeDocument([
+        userTurn('the old question', { withQueryText: true }),
+        assistantTurn('the old, finished answer'),
+        userTurn('the question being answered now', { withQueryText: true }),
+    ]);
+    const model = readPage(doc);
+    assertEqual(2, model.turns.length, 'two turns');
+    assertEqual(1, model.answers.length, 'one answer, and it belongs to the older turn');
+    assertEqual(true, model.pendingTurn, 'the newest turn is pending');
+    assertEqual(null, model.complete, 'so no completion is claimed');
+});
+
+check('pending: while generating, the pending turn is reported incomplete, not unknown', () => {
+    const turn = assistantTurn('the old, finished answer');
+    const doc = makeDocument([
+        userTurn('the old question', { withQueryText: true }),
+        turn,
+        userTurn('the question being answered now', { withQueryText: true }),
+        element('button', { innerText: '停止回答' }),
+    ]);
+    const model = readPage(doc);
+    assertEqual(true, model.pendingTurn, 'pending');
+    assertEqual(true, model.streaming, 'generating');
+    assertEqual(false, model.complete, 'incomplete while generating');
+});
+
+check('pending: once the newest turn has its own answer, completion is decided normally', () => {
+    const doc = makeDocument([
+        userTurn('the old question', { withQueryText: true }),
+        assistantTurn('the old, finished answer'),
+        userTurn('the question being answered now', { withQueryText: true }),
+        assistantTurn('the new answer'),
+    ]);
+    const model = readPage(doc);
+    assertEqual(false, model.pendingTurn, 'nothing pending');
+    assertEqual(true, model.complete, 'the newest answer is finished');
+});
+
 check('completion: a hidden stop control is not a generating state', () => {
     const doc = makeDocument([
         userTurn('question', { withQueryText: true }),

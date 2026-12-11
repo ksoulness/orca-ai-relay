@@ -490,9 +490,9 @@ How it was verified, on this machine, PowerShell 7.7.1:
 
 | check | result |
 | --- | --- |
-| `pwsh -NoProfile -File tests/Run-Tracked-Tests.ps1` | 136 passed, 0 failed (was 111 before this pass; the new cases are the heartbeat, the three stall reasons, the once-per-episode report, the send verdicts, the 40k-character three-bubble handback, the adapter config shape, the preflight's read-only guarantees, its empty-page refusal, the adapter's hygiene checks, and twelve limit-card cases including the once-only notice with its held cleanup and safe-timeout release, plus the observed-not-forecast warning and the absolute-over-relative reset) |
+| `pwsh -NoProfile -File tests/Run-Tracked-Tests.ps1` | 138 passed, 0 failed (was 111 before this pass; the new cases are the heartbeat, the three stall reasons, the once-per-episode report, the send verdicts, the 40k-character three-bubble handback, the adapter config shape, the preflight's read-only guarantees, its empty-page refusal, the adapter's hygiene checks, and twelve limit-card cases including the once-only notice with its held cleanup and safe-timeout release, plus the observed-not-forecast warning, the absolute-over-relative reset, the page-reported pending turn and the localized stop control) |
 | `pwsh -NoProfile -File tests/Run-Tests.ps1` | 58 passed, 0 failed (the raw path is untouched) |
-| `node tests/gemini-dom.test.js` | 17 passed, 0 failed (turns/answers pairing, reasoning exclusion, the completion signal's three states, off-screen line rebuilding, tier degradation, the send hint, and that the adapter reads no cookie, storage, websocket or internal API) |
+| `node tests/gemini-dom.test.js` | 22 passed, 0 failed (turns/answers pairing, reasoning exclusion, the completion signal's three states, off-screen line rebuilding, tier degradation, the send hint, a localized stop button found by its own words, a disabled or hidden one ignored, a pending newest turn never completed from an older answer, and that the adapter reads no cookie, storage, websocket or internal API) |
 | `node tests/agy-quota.test.js` | 18 passed, 0 failed (a card in the newest answer; an older card invisible; an old card beside the current one, where only the current facts come back; prose that mentions a limit; a card without the error label; the right words with no card role; an answer-length blob; no answer container; an unsubstituted selector; banner corroboration only after a match; a frozen countdown labelled `relative`; an absolute banner stamp winning over it; a date-and-time stamp; an unrelated timestamp refused as a reset; the model read from the page's accessible name; an address-shaped accessible name dropped; no card text returned; DOM-only hygiene) |
 | `node tests/gemini-dom.test.js` equivalence case | the adapter's line-boundary rule returns exactly what `templates/page-text.js` returns on the same stand-in DOM, so the duplicated rule cannot drift unnoticed |
 | preflight guard | the fake-invoker preflight issues no `fill`, `keypress`, `click`, `automations` or reply call, and creates no `state.json` |
@@ -559,6 +559,30 @@ written. It also exposed three things that no offline test could have:
 Those three are now covered by offline cases (see the two tables above); the live
 run itself remains the operator's, and this pass neither repeated it nor touched
 that page.
+
+## Two live reads of one real Gemini request
+
+After the operator confirmed a single live send on the Gemini destination, two
+read-only snapshots of that conversation taken a minute apart showed an enabled,
+displayed button reading `停止回答`, while a read-only preflight from the then
+pinned build reported `turns=2, answers=1, streaming=false, complete=true,
+stopControls=0`. That pairing is the whole finding:
+
+- the stop control was localized and carried no usable `aria-label`, so a
+  selector-only stop slot saw nothing and the page read looked idle while it was
+  still answering;
+- the one answer on the page was the *older*, finished one, and its action bar was
+  taken as completion for a newest turn that had not produced anything yet.
+
+Both are now rules rather than accidents: a visible, enabled element carrying a
+stop word in either language counts as a stop control (and `stopControls` reports
+how many), and a page whose own pairing says the newest turn is unanswered
+reports `pendingTurn`, claims no completion, and makes the module refuse
+completion as well. Verified offline with five new adapter cases (localized
+button, disabled and hidden variants, a pending newest turn, and a pending turn
+that becomes answered) and two module cases (the `page_reports_pending_turn`
+refusal, and the preflight reporting both facts). The live re-read that would
+confirm them on that page is the operator's, not this pass's.
 
 ## Provenance
 

@@ -667,6 +667,10 @@ function ConvertTo-TrackingPageModel {
 
     $complete = Get-RelayField $doc 'complete'
     $streaming = Get-RelayField $doc 'streaming'
+    # Optional, and only ever set by a page read that can tell: the newest user
+    # turn has no answer of its own yet. A page that says so never completes,
+    # whatever an older answer's own state or action bar looks like.
+    $pendingTurn = Get-RelayField $doc 'pendingTurn'
     $send = Get-RelayField $doc 'send'
     $sendStatus = [string](Get-RelayField $send 'status')
     if ([string]::IsNullOrWhiteSpace($sendStatus)) { $sendStatus = 'ok' }
@@ -763,6 +767,7 @@ function ConvertTo-TrackingPageModel {
         summaryCards = @($summaryCards.ToArray())
         complete     = if ($null -eq $complete) { $null } else { [bool]$complete }
         streaming    = if ($null -eq $streaming) { $null } else { [bool]$streaming }
+        pendingTurn  = if ($null -eq $pendingTurn) { $null } else { [bool]$pendingTurn }
         sendStatus   = $sendStatus
         sendDetail   = [string](Get-RelayField $send 'detail')
         hasSignal    = (($null -ne $complete) -or ($null -ne $streaming))
@@ -1567,6 +1572,9 @@ function Test-TrackingCompletion {
     if (-not $report.isFinal) { $result.reason = 'marker_is_not_the_last_line'; return $result }
     if ($null -ne $Model.streaming -and $Model.streaming) { $result.reason = 'page_reports_streaming'; return $result }
     if ($null -ne $Model.complete -and -not $Model.complete) { $result.reason = 'page_reports_incomplete'; return $result }
+    # The page's own pairing says the newest turn has produced nothing yet, so an
+    # older answer's completion signal is evidence about the wrong turn.
+    if ((Get-RelayField $Model 'pendingTurn') -eq $true) { $result.reason = 'page_reports_pending_turn'; return $result }
 
     $signalComplete = ($null -ne $Model.complete -and $Model.complete)
     if ($signalComplete -or $seen -gt $SettleTicks) {
@@ -3089,6 +3097,10 @@ function Test-TrackingAdapterPreflight {
         hasSignal        = [bool]$model.hasSignal
         complete         = $model.complete
         streaming        = $model.streaming
+        # What the page says about the turn being answered right now, and the stop
+        # controls it actually shows: the two facts a selector-only read can miss.
+        pendingTurn      = $model.pendingTurn
+        stopControls     = $(if ($null -eq (Get-RelayField $diagnostics 'stopControls')) { 0 } else { [int](Get-RelayField $diagnostics 'stopControls') })
         sendStatus       = $model.sendStatus
         sendHint         = $model.sendDetail
         quota            = $(if ($null -ne $quotaSignal) { [pscustomobject]@{

@@ -122,6 +122,11 @@
         catch (e) { return true; }
     };
 
+    const textOf = el => {
+        try { return String(el.innerText || '').trim(); }
+        catch (e) { return ''; }
+    };
+
     const inside = (el, containers) => containers.some(c => c === el || (c && typeof c.contains === 'function' && c.contains(el)));
 
     // ------------------------------------------------- line boundaries ------
@@ -268,17 +273,83 @@
     }
 
     // ------------------------------------------- generation and completion --
+    // A localized build labels its stop control in its own words: a live page
+    // showed an enabled, displayed button reading 停止回答 with no usable
+    // aria-label, so a selector-only stop slot reported none and the page looked
+    // idle while it was still answering. A stop control is therefore whatever
+    // visible, enabled button-ish element carries a stop word, in either
+    // language, or matches one of the tier selectors.
+    const STOP_WORDS = /停止|停止回答|停止生成|中止生成|取消生成|\bstop\b|\bstop\s+(?:answering|generating|responding)\b/i;
+    const isEnabled = el => {
+        try {
+            if (!el) { return false; }
+            if (el.disabled === true) { return false; }
+            if (typeof el.getAttribute === 'function' && String(el.getAttribute('aria-disabled')) === 'true') { return false; }
+            return true;
+        }
+        catch (e) { return true; }
+    };
+    const stopByText = () => {
+        const found = [];
+        let nodes = [];
+        try { nodes = Array.from(document.querySelectorAll('button, [role="button"]')); }
+        catch (e) { nodes = []; }
+        for (const node of nodes) {
+            if (!isVisible(node) || !isEnabled(node)) { continue; }
+            const label = String((typeof node.getAttribute === 'function' ? node.getAttribute('aria-label') : '') || '');
+            const text = textOf(node);
+            const candidate = label !== '' ? label : text;
+            // A whole answer is not a stop control: only a short label counts.
+            if (candidate === '' || candidate.length > 60) { continue; }
+            if (!STOP_WORDS.test(candidate)) { continue; }
+            found.push(node);
+        }
+        return found;
+    };
+
     const stop = pick('stop');
     const actions = pick('actions');
-    const generating = stop.elements.some(isVisible);
+    const textStops = stopByText();
+    const stopElements = new Set();
+    for (const element of stop.elements) { if (isVisible(element) && isEnabled(element)) { stopElements.add(element); } }
+    for (const element of textStops) { stopElements.add(element); }
+    const generating = stopElements.size > 0;
+    hits.stop = stopElements.size;
+
     const lastAnswerEl = answerSlot.elements.length > 0 ? answerSlot.elements[answerSlot.elements.length - 1] : null;
     const lastHasActions = (actions.entry && lastAnswerEl)
         ? (within(lastAnswerEl, actions.entry.css).length > 0)
         : false;
 
+    // A finished answer in an older turn says nothing about the turn now being
+    // answered: a live read reported one completed old answer with its action bar
+    // while the newest question had none, and a completion claimed from it would
+    // have been a claim about the wrong turn. So when the pairing is known and the
+    // newest user turn has no answer of its own, no completion is claimed at all.
+    let pendingTurn = null;
+    if (turns.length > 0) {
+        if (answers.length === 0) {
+            pendingTurn = true;
+        }
+        else if (answerTurns.length === answers.length) {
+            const paired = answerTurns.filter(turn => typeof turn === 'number' && turn >= 0);
+            const newestAnswered = paired.length > 0 ? Math.max(...paired) : -1;
+            pendingTurn = newestAnswered < turns.length - 1;
+        }
+    }
+
     let complete = null;
-    if (actions.entry) { complete = (!generating && lastHasActions); }
-    else if (generating) { complete = false; }
+    if (generating) {
+        complete = false;
+    }
+    else if (pendingTurn === true) {
+        // No claim either way: the current turn has produced nothing yet, and an
+        // older answer's action bar is not evidence about it.
+        complete = null;
+    }
+    else if (actions.entry) {
+        complete = lastHasActions;
+    }
 
     // ------------------------------------------------------------- send -----
     // Structural facts only, and never a terminal verdict: a disabled send
@@ -315,6 +386,7 @@
         answerTurns: answerTurns,
         complete: complete,
         streaming: generating,
+        pendingTurn: pendingTurn,
         send: { status: 'ok', detail: hint },
         diagnostics: {
             slots: hits,
@@ -322,7 +394,10 @@
             turns: turns.length,
             answers: answers.length,
             paired: paired,
-            lastAnswerHasActions: !!lastHasActions
+            lastAnswerHasActions: !!lastHasActions,
+            stopControls: stopElements.size,
+            stopByText: textStops.length,
+            pendingTurn: pendingTurn
         }
     });
 })()

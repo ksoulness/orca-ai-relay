@@ -232,9 +232,11 @@ try {
                 Write-Output ("verdict:       {0}  (a transport failure is an error, not a verdict)" -f $result.verdict)
                 Write-Output ("read:          turns={0} answers={1} pairedAnswers={2}  completion={3}  pageSignal={4}" -f `
                     $result.turns, $result.answers, $result.pairedAnswers, $result.completionMode, $result.hasSignal)
-                Write-Output ("page now says: complete={0} streaming={1} send={2}" -f `
+                Write-Output ("page now says: complete={0} streaming={1} pendingTurn={2} stopControls={3} send={4}" -f `
                     $(if ($null -eq $result.complete) { 'unknown' } else { $result.complete }),
                     $(if ($null -eq $result.streaming) { 'unknown' } else { $result.streaming }),
+                    $(if ($null -eq $result.pendingTurn) { 'unknown' } else { $result.pendingTurn }),
+                    $result.stopControls,
                     $result.sendStatus)
                 if ($null -ne $result.quota) {
                     Write-Output ("limit card:    configured ({0}); present={1} kind={2} model={3} reset={4} (basis {5})" -f `

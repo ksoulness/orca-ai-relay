@@ -264,6 +264,21 @@ but hold — that is the safe timeout working, not a leak. If you want the
 automation gone sooner, `orca automations remove <id>` is the same act the
 deadline would perform.
 
+## The preflight says `pendingTurn=True` and `stopControls=0` while the page is clearly answering
+
+Then the stop control on that page is labelled in words or a language the shipped
+stop list does not know yet, so the page read claims nothing about the turn in
+flight — the safe direction, but it also means completion leans on the marker and
+quiescence. While a real answer is being written, the reading to expect is
+`streaming=True pendingTurn=True`, and `stopControls=1` once the stop button is
+recognized. Adding the page's own wording to `STOP_WORDS` in
+`templates/gemini-dom.read.js` is the narrow fix; a selector alone is not, because
+a label rendered as the button's text has no `aria-label` to match.
+
+`pendingTurn=False` with `complete=False` is a different reading: the newest turn
+does have its answer, and the page is telling you that answer is still being
+written.
+
 ## The preflight says the page does not match the destination
 
 `RLY444` means the read expression returned neither user turns nor assistant

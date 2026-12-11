@@ -31,6 +31,8 @@ names rather than something the relay is free to choose.
 | 20 | A limit card cannot close a request on its own | the shipped classifier reads one answer only, and `Resolve-TrackingQuota` accepts it only when that answer belongs to this request's own anchored turn; an unplaceable or other-turn card is recorded as unconfirmed and closes nothing |
 | 21 | A refusal is routed once, and cleaned up only when settled | the status notice is attempted once per request and never re-sent; the automation is removed in the same tick only after a confirmed notice or an origin that has no confirmable reply call, otherwise the cleanup is held until the documented deadline and released by `status_handback_expired` |
 | 22 | A frozen countdown is never presented as the time left | the card's relative window is recorded as `resetIn` with `resetBasis = relative` and printed and handed back as wording from the error time; only an absolute stamp taken from a reset label (`resetAt`) is presented as a time, and an unrelated timestamp is never read as one |
+| 23 | One turn's completion never stands in for another's | a page read may report `pendingTurn`; when it does, an older answer's own state or action bar produces no completion, and the module refuses it (`page_reports_pending_turn`) even if a later read disagrees about its signal |
+| 24 | Generation is detected by what the page shows, not by one wording | a stop control counts only when it is visible and enabled and either matches a tier selector or carries a stop word in either language; a localized label with no `aria-label` is what a real page showed |
 
 ## What the bot must never do
 
