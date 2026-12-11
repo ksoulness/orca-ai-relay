@@ -8,6 +8,8 @@
     "lateGraceMs": 300000,
     "settleTicks": 1,
     "markerPrefix": "RELAY",
+    "runsIn": "new",
+    "resultsTo": "none",
     "instruction": "When you have finished answering, end your reply with this exact line on its own, unchanged, with nothing after it: {marker}",
     "tickCommand": ""
   },

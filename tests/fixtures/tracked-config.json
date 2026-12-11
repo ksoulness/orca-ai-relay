@@ -6,7 +6,9 @@
     "deadlineMs": 600000,
     "lateGraceMs": 120000,
     "settleTicks": 1,
-    "markerPrefix": "RELAY"
+    "markerPrefix": "RELAY",
+    "runsIn": "new",
+    "resultsTo": "none"
   },
   "targets": {
     "Dot": {

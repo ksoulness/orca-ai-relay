@@ -185,6 +185,8 @@ try {
                 requestId = $RequestId
                 name      = $plan.name
                 schedule  = $plan.schedule
+                runsIn    = $plan.runsIn
+                resultsTo = $plan.resultsTo
                 precheck  = $plan.precheck
                 tick      = $plan.tick
                 create    = $plan.create
@@ -195,6 +197,7 @@ try {
             }
             else {
                 Write-Output ("create:   orca " + ($plan.create -join ' '))
+                Write-Output ("runs in:  {0}   results to: {1}   (a tick stays silent unless resultsTo says otherwise)" -f $plan.runsIn, $plan.resultsTo)
                 Write-Output ("precheck: " + $plan.precheck)
                 Write-Output ("tick:     " + $plan.tick)
                 Write-Output ("remove:   orca " + (($plan.remove -join ' ').Replace('<AUTOMATION_ID>', '<the id create returned>')))

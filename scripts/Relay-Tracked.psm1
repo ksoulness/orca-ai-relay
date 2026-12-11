@@ -483,6 +483,11 @@ function Get-TrackingConfig {
         instruction  the appended line; must contain {marker}
         tickCommand  command the automation precheck and prompt use; defaults
                      to this repository's tick, and may use {id} {config} {script}
+        runsIn       where the tick runs, default `new`: a fresh conversation,
+                     so a tick never writes into a chat the operator is using
+        resultsTo    where a tick's own result goes, default `none`: silent.
+                     The answer is handed back by the reply call, not by the
+                     scheduled run, so a one-minute tick posts nothing.
     #>
     param([Parameter(Mandatory)][string]$Path)
 
@@ -499,12 +504,24 @@ function Get-TrackingConfig {
         throw (New-RelayFailure 'RLY400' 'this config has no tracking block, so it is a raw relay config; the tracked trial is opt-in and needs a tracking block, and the raw one-shot refuses one that has it')
     }
     Assert-RelayAllowedKeys -Object $tracking -Allowed @('storePath', 'bot', 'schedule', 'deadlineMs', 'lateGraceMs',
-        'settleTicks', 'markerPrefix', 'instruction', 'tickCommand') -Where 'tracking'
+        'settleTicks', 'markerPrefix', 'instruction', 'tickCommand', 'runsIn', 'resultsTo') -Where 'tracking'
 
     $base = Get-RelayConfig -Path $Path -ExtraTopLevelKeys @('tracking') -ExtraTargetKeys @('observe')
 
     $schedule = [string](Get-RelayField $tracking 'schedule')
     if ([string]::IsNullOrWhiteSpace($schedule)) { $schedule = $script:DefaultTickSchedule }
+
+    $runsIn = [string](Get-RelayField $tracking 'runsIn')
+    if ([string]::IsNullOrWhiteSpace($runsIn)) { $runsIn = 'new' }
+    if ($runsIn -notmatch '^(new|chat|chat:[^\s]+)$') {
+        throw (New-RelayFailure 'RLY401' "tracking.runsIn '$runsIn' is not one of new, chat, chat:<id>")
+    }
+
+    $resultsTo = [string](Get-RelayField $tracking 'resultsTo')
+    if ([string]::IsNullOrWhiteSpace($resultsTo)) { $resultsTo = 'none' }
+    if ($resultsTo -notin @('none', 'chat', 'thread')) {
+        throw (New-RelayFailure 'RLY401' "tracking.resultsTo '$resultsTo' is not one of none, chat, thread")
+    }
 
     $instruction = [string](Get-RelayField $tracking 'instruction')
     if ([string]::IsNullOrWhiteSpace($instruction)) { $instruction = $script:DefaultTrackingInstruction }
@@ -564,6 +581,8 @@ function Get-TrackingConfig {
         markerPrefix = $markerPrefix
         instruction = $instruction
         tickCommand = [string](Get-RelayField $tracking 'tickCommand')
+        runsIn      = $runsIn
+        resultsTo   = $resultsTo
         raw         = $base
     }
 }
@@ -700,11 +719,16 @@ function New-TrackingDeliveryPlan {
     <#
       Where the answer goes back to, from the origin recorded when the request
       was made. `orchestration` and `bot-thread` are machine-verifiable: the
-      reply call returns a receipt. A chat origin can only be answered by the
-      automation run's own final message, which no script can confirm, and that
-      is reported as unverified rather than claimed.
+      reply call returns a receipt.
+
+      Any other origin has no reply call this trial can make and confirm. With
+      the default silent tick (`resultsTo` = none) the answer is kept in the
+      local answer file and reported by `-Mode status`; only an explicit
+      `resultsTo` of `chat` routes it through the automation run's own final
+      message, which no script can confirm. Either way it is reported as
+      unverified instead of claimed.
     #>
-    param([Parameter(Mandatory)]$Record)
+    param([Parameter(Mandatory)]$Record, [string]$ResultsTo = 'none')
     $kind = [string](Get-TrackedPath $Record 'origin.kind')
     switch ($kind) {
         'orchestration' {
@@ -721,10 +745,11 @@ function New-TrackingDeliveryPlan {
             return [pscustomobject]@{ kind = $kind; method = 'bot reply'; verifiable = $true; argvTemplate = @('bot', 'reply', '--text-file', '<ANSWER_FILE>') }
         }
         'chat' {
-            return [pscustomobject]@{ kind = $kind; method = 'automation run final message'; verifiable = $false; argvTemplate = @() }
+            $method = if ($ResultsTo -eq 'chat') { 'automation run final message (unverified)' } else { 'local answer file only: the tick is silent, so nothing is posted to the chat' }
+            return [pscustomobject]@{ kind = $kind; method = $method; verifiable = $false; argvTemplate = @() }
         }
         default {
-            return [pscustomobject]@{ kind = 'stdout'; method = 'caller chat turn'; verifiable = $false; argvTemplate = @() }
+            return [pscustomobject]@{ kind = 'stdout'; method = 'local answer file only: the caller reads it, nothing is posted'; verifiable = $false; argvTemplate = @() }
         }
     }
 }
@@ -737,10 +762,17 @@ function Get-TrackingPrecheckCommand {
 function Get-TrackingAutomationPlan {
     <#
       The exact argv for the one temporary automation this request gets: a
-      scheduled run, every minute by default, that executes one tick and reports
-      its one-line outcome in the chat that asked. Nothing is created here; the
-      caller has to ask for it, and nothing in the trial uses a permanent
-      scheduler.
+      scheduled run, every minute by default, that executes exactly one tick.
+
+      The tick runs in a fresh conversation and posts nothing (`--runs-in new`
+      plus `--results-to none`, the pair confirmed on a real Orca). That is
+      deliberate: a one-minute run that reported into a chat would fill it, and
+      the answer is handed back by the reply call to the original message, not
+      by whatever the scheduled run says. The run's only jobs are the tick, the
+      evidence in the local store, and taking its own automation away.
+
+      Nothing is created here; the caller has to ask for it, and nothing in the
+      trial uses a permanent scheduler.
     #>
     param(
         [Parameter(Mandatory)]$Config,
@@ -763,8 +795,11 @@ function Get-TrackingAutomationPlan {
         $tick = $tick.Replace('{id}', $requestId).Replace('{config}', $configPath).Replace('{script}', $Script)
     }
 
-    $chatId = [string](Get-TrackedPath $Record 'origin.chatId')
     $name = 'relay ' + $requestId
+    $runsIn = [string](Get-RelayField $Config 'runsIn')
+    if ([string]::IsNullOrWhiteSpace($runsIn)) { $runsIn = 'new' }
+    $resultsTo = [string](Get-RelayField $Config 'resultsTo')
+    if ([string]::IsNullOrWhiteSpace($resultsTo)) { $resultsTo = 'none' }
     $createParts = @(
         'automations', 'create',
         '--bot', $bot,
@@ -772,16 +807,15 @@ function Get-TrackingAutomationPlan {
         '--trigger', [string](Get-RelayField $Config 'schedule'),
         '--precheck', $precheck,
         '--precheck-timeout', '60',
-        '--prompt', ("Run exactly this one relay tick and report only its one-line outcome, with no other action: {0} . Do not type into any page, do not resend, and do not create or remove any automation yourself." -f $tick)
+        '--prompt', ("Run exactly this one relay tick, and do nothing else: {0} . Do not type into any page, do not resend, and do not create or remove any automation yourself beyond what that command does." -f $tick)
     )
-    if (-not [string]::IsNullOrWhiteSpace($chatId)) {
-        $createParts += @('--runs-in', ("chat:{0}" -f $chatId))
-    }
-    $createParts += @('--results-to', 'chat', '--json')
+    $createParts += @('--runs-in', $runsIn, '--results-to', $resultsTo, '--json')
 
     return [pscustomobject]@{
         name     = $name
         schedule = [string](Get-RelayField $Config 'schedule')
+        runsIn   = $runsIn
+        resultsTo = $resultsTo
         precheck = $precheck
         tick     = $tick
         create   = $createParts
@@ -818,21 +852,41 @@ function Read-TrackingAutomationId {
 function Invoke-TrackingAutomationCreate {
     <#
       Creates the temporary automation from a plan, then confirms it is really
-      listed. An unreadable id is a loud stop: an automation that exists without
-      a recorded id can never be removed by this trial, so it must be reported,
-      not assumed.
+      listed.
+
+      The create envelope's exact shape is the one thing about this step that was
+      not verified at runtime. The listing, by contrast, was: it returns
+      `result.automations[].{id,name}`, and a real bot run has removed its own
+      automation by an id it took from a listing. So when no id can be read out
+      of the create reply, the trial looks the automation up by the unique name
+      it owns instead of guessing. Only when that fails too — nothing named it,
+      or several automations carry it — does it stop loudly, because an
+      automation that exists without a recorded id can never be removed here.
     #>
     param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Plan, [Parameter(Mandatory)][scriptblock]$Orca)
     $raw = Invoke-RelayOrca -Orca $Orca -Argv $Plan.create
     $result = ConvertFrom-RelayEnvelope -Json $raw -What 'orca automations create'
     $id = Read-TrackingAutomationId -Result $result
+    $viaName = $false
     if ([string]::IsNullOrWhiteSpace($id)) {
-        throw (New-RelayFailure 'RLY442' 'the temporary automation was created but Orca did not return its id; remove it by hand from orca automations list before continuing')
+        $probeRaw = Invoke-RelayOrca -Orca $Orca -Argv $Plan.list
+        $probe = ConvertFrom-RelayEnvelope -Json $probeRaw -What 'orca automations list'
+        $named = @(@(Get-RelayField $probe 'automations') | Where-Object { [string](Get-RelayField $_ 'name') -eq [string]$Plan.name })
+        if ($named.Count -eq 1) {
+            $id = [string](Get-RelayField $named[0] 'id')
+            $viaName = $true
+        }
+        elseif ($named.Count -gt 1) {
+            throw (New-RelayFailure 'RLY442' ("the temporary automation was created without a readable id and {0} automations now carry the name '{1}'; remove the extra ones by hand before continuing" -f $named.Count, $Plan.name))
+        }
+        else {
+            throw (New-RelayFailure 'RLY442' 'the temporary automation was created but neither its id nor an automation named for this request could be found; remove it by hand from orca automations list before continuing')
+        }
     }
     $listRaw = Invoke-RelayOrca -Orca $Orca -Argv $Plan.list
     $listed = ConvertFrom-RelayEnvelope -Json $listRaw -What 'orca automations list'
     $found = @(@(Get-RelayField $listed 'automations') | Where-Object { [string](Get-RelayField $_ 'id') -eq $id })
-    return [pscustomobject]@{ id = $id; confirmed = ($found.Count -eq 1); listed = $listed }
+    return [pscustomobject]@{ id = $id; confirmed = ($found.Count -eq 1); viaName = $viaName; listed = $listed }
 }
 
 function Remove-TrackingAutomation {
@@ -944,7 +998,7 @@ function Start-TrackedRequest {
     }
 
     if (-not $Send) {
-        $plan.delivery = New-TrackingDeliveryPlan -Record $record
+        $plan.delivery = New-TrackingDeliveryPlan -Record $record -ResultsTo ([string](Get-RelayField $Config 'resultsTo'))
         return [pscustomobject]$plan
     }
 
@@ -1041,7 +1095,7 @@ function Start-TrackedRequest {
     $plan.sendConfirmed = $true
     $plan.sendStatus = 'accepted'
     $plan.note = 'sent once, and the marker turn was confirmed on the page'
-    $plan.delivery = New-TrackingDeliveryPlan -Record $record
+    $plan.delivery = New-TrackingDeliveryPlan -Record $record -ResultsTo ([string](Get-RelayField $Config 'resultsTo'))
     return [pscustomobject]$plan
 }
 
@@ -1103,6 +1157,8 @@ function Invoke-TrackingTick {
                 $actions.Add('remove-automation')
                 if ($Execute) {
                     try {
+                        # Evidence first: removal deletes the run history.
+                        Save-TrackingStore -Path $resolvedStore -Store $store
                         $removal = Remove-TrackingAutomation -Config $Config -Record $record -Orca $Orca
                         Set-TrackedPath -Record $record -Path 'automation.removalAttempts' -Value ([int](Get-TrackedPath $record 'automation.removalAttempts') + 1)
                         Set-TrackedPath -Record $record -Path 'automation.removalConfirmed' -Value ([bool]$removal.confirmed)
@@ -1298,7 +1354,7 @@ function Invoke-TrackingTick {
 
         # 5. Deliver, once.
         if ($state -eq 'answered') {
-            $deliveryPlan = New-TrackingDeliveryPlan -Record $record
+            $deliveryPlan = New-TrackingDeliveryPlan -Record $record -ResultsTo ([string](Get-RelayField $Config 'resultsTo'))
             $result.delivery = $deliveryPlan.method
             $alreadyDelivered = [bool](Get-TrackedPath $record 'delivery.confirmed') -or [bool](Get-TrackedPath $record 'delivery.uncertain')
             if (-not $alreadyDelivered -and $deliveryPlan.argvTemplate.Count -gt 0) {
@@ -1335,16 +1391,16 @@ function Invoke-TrackingTick {
                 }
             }
             elseif (-not $alreadyDelivered) {
-                $actions.Add('deliver:' + $deliveryPlan.kind + ' (this origin can only be answered by the run''s own final message, which no script can confirm)')
+                $actions.Add('deliver:' + $deliveryPlan.kind + ' (' + $deliveryPlan.method + ')')
                 if ($Execute) {
                     Set-TrackedPath -Record $record -Path 'delivery.method' -Value $deliveryPlan.method
                     Set-TrackedPath -Record $record -Path 'delivery.verifiable' -Value $false
                     Set-TrackedPath -Record $record -Path 'delivery.deliveredAt' -Value $Now.ToString('o')
-                    Set-TrackingState -Record $record -State 'delivered' -Detail 'answer printed for the calling chat; confirmation is the automation run itself' -Now $Now
+                    Set-TrackingState -Record $record -State 'delivered' -Detail ('answer kept for this origin: ' + $deliveryPlan.method) -Now $Now
                     $state = 'delivered'
                     $result.state = 'delivered'
                     $result.changed = $true
-                    $result.note = 'answer is ready for the run to hand back; this origin has no machine-confirmable reply call'
+                    $result.note = 'the answer is in the local answer file; this origin has no machine-confirmable reply call, so nothing was posted'
                     $actions.Add('remove-automation')
                     $saved = $true
                 }
@@ -1352,11 +1408,15 @@ function Invoke-TrackingTick {
         }
 
         # 6. Housekeeping: only after a confirmed handback or a terminal state.
-        #    A live request always keeps its automation.
+        #    A live request always keeps its automation. The outcome is written
+        #    to the store first, on purpose: removing an automation deletes its
+        #    run history, so the local record has to hold the evidence before the
+        #    rule disappears.
         if ($Execute -and -not (Test-TrackingLive -Record $record)) {
             $automationId = [string](Get-TrackedPath $record 'automation.id')
             if ($automationId -and -not [bool](Get-TrackedPath $record 'automation.removalConfirmed')) {
                 try {
+                    Save-TrackingStore -Path $resolvedStore -Store $store
                     $removal = Remove-TrackingAutomation -Config $Config -Record $record -Orca $Orca
                     Set-TrackedPath -Record $record -Path 'automation.removalAttempts' -Value ([int](Get-TrackedPath $record 'automation.removalAttempts') + 1)
                     Set-TrackedPath -Record $record -Path 'automation.removalConfirmed' -Value ([bool]$removal.confirmed)

@@ -67,9 +67,21 @@ orca automations create --bot <bot> --name "relay <request>" \
   --trigger "*/1 * * * *" \
   --precheck "pwsh -NoProfile -File <repo>/scripts/Relay-Tracked.ps1 -ConfigPath <cfg> -Precheck -RequestId <id>" \
   --precheck-timeout 60 \
-  --prompt "Run exactly this one relay tick and report only its one-line outcome: ... -Tick -RequestId <id> -Execute -Json ..." \
-  --runs-in chat:<originating chat> --results-to chat --json
+  --prompt "Run exactly this one relay tick, and do nothing else: ... -Tick -RequestId <id> -Execute -Json ..." \
+  --runs-in new --results-to none --json
 ```
+
+The tick is deliberately silent. `--runs-in new` gives every run a fresh
+conversation and `--results-to none` posts nothing anywhere, because a
+one-minute run that reported into a chat would fill it, and the answer is handed
+back by the reply call to the original message, not by whatever the scheduled
+run says. The run's only jobs are the tick, the evidence in the local store, and
+taking its own automation away.
+
+That order matters and is enforced in code: the handback outcome is written to
+the store **before** the removal call, because `orca automations remove` deletes
+the automation together with its run history, so after removal the local record
+is the only evidence left.
 
 `orca automations trigger-options` was checked on the installed Orca (1.4.304):
 there is **no** web-page-reply event — Slack, GitHub, Linear, Gmail and calendar
@@ -93,6 +105,8 @@ becomes an inert skip instead of a loop.
     "lateGraceMs": 300000,
     "settleTicks": 1,
     "markerPrefix": "RELAY",
+    "runsIn": "new",
+    "resultsTo": "none",
     "instruction": "... {marker} ..."
   },
   "targets": {
@@ -123,6 +137,8 @@ file (`RLY115`) rather than quietly ignoring the block.
 | `lateGraceMs` | how long a late answer is still collected after the deadline | 300000 (5 min) |
 | `settleTicks` | consecutive identical reads that prove the answer stopped changing | 1 |
 | `markerPrefix` | marker word, letters and digits only | `RELAY` |
+| `runsIn` | where a tick runs: `new`, `chat` or `chat:<id>` | `new` |
+| `resultsTo` | where a tick's own result goes: `none`, `chat` or `thread` | `none` |
 | `instruction` | the appended line; must contain `{marker}` | see above |
 | `tickCommand` | override for the tick the automation runs; may use `{id}`, `{config}`, `{script}` | the repository's own tick |
 
@@ -164,9 +180,12 @@ names). Only a hash of destination plus key is stored — never the URL.
 `-Source orchestration` hands the answer back with
 `orca orchestration reply --id <original message> --body-file <answer>`, which
 returns a receipt — the only handback path a script can confirm. `bot-thread`
-uses `orca bot reply --text-file`. Any other origin is answered by the
-automation run's own final message, which no script can confirm, and is recorded
-as unverified.
+uses `orca bot reply --text-file`. Any other origin has no reply call this trial
+can make and confirm: with the default silent tick the answer is written to the
+local answer file and reported by `-Mode status`. Setting `tracking.resultsTo`
+to `chat` instead routes it through the automation run's own final message — and
+then the chat gets a message on every tick, which is why it is not the default.
+Either way the record says `verifiable: false`.
 
 ## Failure modes, and what each one does
 
@@ -192,43 +211,65 @@ as unverified.
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-75 cases in `tests/Run-Tracked-Tests.ps1`, plus the raw suite and the data
+79 cases in `tests/Run-Tracked-Tests.ps1`, plus the raw suite and the data
 audit. Verified by reading the installed CLI (`orca 1.4.304`):
 `orca automations create|edit|remove|list|show|trigger-options --help`, and
 `orca orchestration reply --help` (`--id`, `--body-file`, `--from`).
 
-**Not verified at runtime, because it would mean creating a real automation or
-sending a live message.** Each one is a step of the live trial below:
+Verified at runtime, on this machine, with an isolated throwaway automation that
+touched no website and no external chat — a real Orca cron `* * * * *`
+automation created with `--runs-in new --results-to none`, scheduled for
+19:36:00 and dispatched at 19:36:04. Its own run first recorded its evidence,
+then removed its own exact id and got `ok:true, removed:true` back; an
+independent lookup then found it absent and every other rule unchanged. So:
+
+- a scheduled run of a bot **can** create and remove a real automation on an
+  exact id, in that order;
+- `--runs-in new` together with `--results-to none` is a working pair, which is
+  what the trial now plans by default;
+- removal takes the automation and its run history with it, so the local store
+  must hold the outcome first. The trial saves before removing, and a test
+  asserts the record already says `delivered` at the moment the removal call
+  arrives.
+
+A read-only `orca automations list --json` also confirmed the listing envelope
+the trial reads (`result.automations[].{id,name}`). Because of that, an
+unreadable id in the create reply is no longer a dead end: the trial looks the
+automation up by the unique name the request owns, and only stops loudly when
+nothing — or more than one automation — carries that name.
+
+**Still not verified at runtime.** Each one is a step of the live trial below:
 
 1. That `orca automations create --json` returns the new id where
-   `Read-TrackingAutomationId` looks for it (`result.automation.id`, then a few
-   other shapes). An unreadable id is a loud stop (`RLY442`), but the automation
-   would already exist and must then be removed by hand.
-2. That a scheduled run of the bot can remove its own automation
-   (`orca automations remove <id>` from inside the run).
-3. That `--runs-in chat:<id>` plus `--results-to chat` really posts the run's
-   result in the chat that made the request.
-4. That `orca orchestration reply --id <message>` from a scheduled run, with
+   `Read-TrackingAutomationId` looks for it. The name lookup above is the
+   fallback, and it only works if the create really landed, so this is a
+   cosmetic unknown rather than a blocker.
+2. That `orca orchestration reply --id <message>` from a scheduled run, with
    `--from` set to the asking handle, wakes the original chat — help text says a
    reply returns to its sender by itself, and the receipt is the confirmation
-   this trial relies on.
-5. That `--precheck` exits behave as documented (0 continues, anything else
-   skips) on this Orca build.
-6. That `--missed-run-grace-minutes` is needed at all: a one-minute schedule on
+   this trial relies on. **This is the one remaining end-to-end unknown.**
+3. That `--precheck` exits behave as documented (0 continues, anything else
+   skips) on this Orca build. The isolated smoke test did not exercise a
+   precheck.
+4. That `--missed-run-grace-minutes` is needed at all: a one-minute schedule on
    a sleeping machine can miss runs, and this trial does not set the grace
    window yet.
-7. Any page-specific expression: `readExpression`, `conversationRegex`, and the
+5. Any page-specific expression: `readExpression`, `conversationRegex`, and the
    `complete`/`streaming` signals are per-site and must be measured by hand on
    the real page. Without them the trial still works, but completion falls back
    to quiescence, which is weaker against a streaming pause.
-8. Whether the page ever renders the instruction into the assistant answer as a
+6. Whether the page ever renders the instruction into the assistant answer as a
    quote. If it does, the marker can appear twice; the trial then refuses the
    answer instead of delivering half of it.
+7. Whether an explicit `--results-to chat` is wanted at all. It works as a
+   setting, but it means the chat gets a message every minute, so the default is
+   silence and an answer with a chat origin is kept in the local answer file
+   until someone reads it.
 
 ## A small, safe live trial
 
-Nothing below is done by the trial itself: the two live steps are the
-operator's, and each is reversible.
+Nothing below happens on its own: the send and the automation creation are the
+operator's, each is reversible, and the scheduled tick stays silent.
 
 1. **Prepare.** One Orca bot (`orca bot create --offer --name relay …`), one
    already signed-in web chat tab, and `relay.tracked.json` copied from
@@ -250,11 +291,14 @@ operator's, and each is reversible.
 5. **Add the automation.** `-Mode plan -RequestId <request>` prints the exact
    `orca automations create` line. Create it (or re-run step 3 with
    `-CreateAutomation`), then confirm it with `orca automations list` and
-   `orca automations runs --id <automation>`.
-6. **Watch one full request end to end.** Answer arrives in the originating
-   chat, `-Mode status` says `delivered`, `orca automations list` no longer shows
-   the automation. If any of the six unverified points above fails, stop there:
-   the request is still safe, nothing is resent.
+   `orca automations runs --id <automation>`. Nothing appears in any chat: that
+   is the point of `--results-to none`.
+6. **Watch one full request end to end.** The answer arrives on the originating
+   message (`-Mode status` says `delivered`, with the reply receipt recorded),
+   `orca automations list` no longer shows the automation, and `-Mode status`
+   shows `automationRemoved: true`. This is the step that settles the one
+   remaining unknown, the cross-chat reply from a scheduled run. If anything
+   else fails, stop there: the request is still safe, nothing is resent.
 7. **Abort at any time.** `-Mode abandon -RequestId <request> -Execute`, then a
    tick (or `orca automations remove <id>` by hand) to take the automation away.
 8. **Break it on purpose.** Delete the question with the marker by hand, and

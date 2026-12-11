@@ -123,7 +123,10 @@ function New-TrackedFake {
         [switch]$ReplyFails,
         [switch]$CreateWithoutId,
         [switch]$CreateReturnsListShape,
-        [switch]$RemoveKeepsListing
+        [switch]$CreateUnlisted,
+        [switch]$RemoveKeepsListing,
+        [string]$ProbeStorePath = '',
+        [string]$ProbeRequestId = ''
     )
     $script:Tracked = @{
         calls              = New-Object System.Collections.Generic.List[object]
@@ -137,7 +140,13 @@ function New-TrackedFake {
         createWithoutId    = [bool]$CreateWithoutId
         removeKeepsListing = [bool]$RemoveKeepsListing
         createListShape    = [bool]$CreateReturnsListShape
+        createUnlisted     = [bool]$CreateUnlisted
         nextAutomationId   = 'aaaaaaaa-0000-4000-8000-0000000000a1'
+        automationNames    = @{}
+        probeStorePath     = $ProbeStorePath
+        probeRequestId     = $ProbeRequestId
+        stateAtRemoval     = ''
+        confirmedAtRemoval = $false
     }
     $invoker = {
         param([string[]]$Argv, [string]$Stdin)
@@ -172,10 +181,20 @@ function New-TrackedFake {
             '^keypress' { '{"ok":true,"result":{"pressed":true}}'; break }
             '^click ' { '{"ok":true,"result":{"clicked":true}}'; break }
             '^automations create' {
-                if ($state.createWithoutId) { '{"ok":true,"result":{}}' }
+                $nameAt = [array]::IndexOf($Argv, '--name')
+                $createdName = if ($nameAt -ge 0) { [string]$Argv[$nameAt + 1] } else { 'relay' }
+                if ($state.createUnlisted) { '{"ok":true,"result":{}}' }
+                elseif ($state.createWithoutId) {
+                    # Created, registered, but the reply carries no id.
+                    $id = $state.nextAutomationId
+                    $state.automations = @($state.automations + $id)
+                    $state.automationNames[$id] = $createdName
+                    '{"ok":true,"result":{}}'
+                }
                 else {
                     $id = $state.nextAutomationId
                     $state.automations = @($state.automations + $id)
+                    $state.automationNames[$id] = $createdName
                     if ($state.createListShape) {
                         ([ordered]@{ ok = $true; result = [ordered]@{ automations = @([ordered]@{ id = $id; name = 'relay' }) } } | ConvertTo-Json -Depth 8 -Compress)
                     }
@@ -186,12 +205,26 @@ function New-TrackedFake {
                 break
             }
             '^automations list' {
-                $rows = @($state.automations | ForEach-Object { [ordered]@{ id = $_; name = 'relay' } })
+                $rows = @($state.automations | ForEach-Object {
+                        $rowName = if ($state.automationNames.ContainsKey($_)) { $state.automationNames[$_] } else { 'relay' }
+                        [ordered]@{ id = $_; name = $rowName }
+                    })
                 ([ordered]@{ ok = $true; result = [ordered]@{ automations = $rows } } | ConvertTo-Json -Depth 8 -Compress)
                 break
             }
             '^automations remove' {
                 $id = [string]$Argv[2]
+                if (-not [string]::IsNullOrWhiteSpace($state.probeStorePath)) {
+                    # What the store already holds when the automation is taken
+                    # away: the outcome has to be on disk first, because removal
+                    # deletes the automation and its run history.
+                    $probe = Read-TrackingStore -Path $state.probeStorePath
+                    $hit = @(@($probe.requests) | Where-Object { [string]$_.id -eq $state.probeRequestId })
+                    if ($hit.Count -eq 1) {
+                        $state.stateAtRemoval = [string]$hit[0].state
+                        $state.confirmedAtRemoval = [bool]$hit[0].delivery.confirmed
+                    }
+                }
                 if (-not $state.removeKeepsListing) {
                     $state.automations = @($state.automations | Where-Object { $_ -ne $id })
                 }
@@ -776,6 +809,28 @@ Test-Case 'delivery: repeated ticks deliver once and remove the automation once'
     Assert-Equal 1 (Get-TrackedCalls 'orchestration reply').Count
 }
 
+Test-Case 'delivery: the outcome is on disk before the automation is taken away' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText)) `
+        -Automations @('aaaaaaaa-0000-4000-8000-0000000000a1') `
+        -ProbeStorePath $dir -ProbeRequestId 'req-synthetic-1'
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{
+        'automation.id'               = 'aaaaaaaa-0000-4000-8000-0000000000a1'
+        'automation.createdConfirmed' = $true
+    } | Out-Null
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("answer`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    [void](Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))
+    # Removal deletes the automation and its run history, so the store has to
+    # hold the handback evidence at the moment the rule disappears.
+    Assert-Equal 'delivered' $script:Tracked.stateAtRemoval
+    Assert-True $script:Tracked.confirmedAtRemoval 'the receipt was already recorded'
+    Assert-Equal 1 (Get-TrackedCalls 'automations remove').Count
+}
+
 Test-Case 'delivery: a failed handback is unconfirmed and never retried' {
     $dir = New-TempDir
     $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
@@ -804,9 +859,11 @@ Test-Case 'delivery: a chat origin is reported as not machine-verifiable' {
     $script:Tracked.pageIndex = 0
     $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
     Assert-Equal 'answered' $tick.state
-    Assert-Contains ($tick.actions -join ' ') 'final message'
+    Assert-Contains ($tick.actions -join ' ') 'local answer file'
+    Assert-Contains $tick.delivery 'silent'
     $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
     Assert-False $record.delivery.verifiable
+    Assert-True (Test-Path -LiteralPath $record.replies.answerPath) 'the answer is kept locally'
 }
 
 # ------------------------------------------------------------ safety ----
@@ -970,13 +1027,45 @@ Test-Case 'automation: the plan is one scheduled run per minute with a precheck,
     $line = $plan.create -join ' '
     Assert-Contains $line '--trigger */1 * * * *'
     Assert-Contains $line '--bot relay'
-    Assert-Contains $line '--runs-in chat:chat-synthetic-1'
-    Assert-Contains $line '--results-to chat'
+    Assert-Contains $line '--runs-in new'
+    Assert-Contains $line '--results-to none'
+    Assert-False ($line.Contains('--results-to chat')) 'a one-minute tick never posts into a chat'
     Assert-Contains $line '-Precheck'
     Assert-Contains $line '-Tick' 'the tick is named'
     Assert-Contains $line '-Execute' 'the tick acts, so the automation is not a no-op'
     Assert-Equal 0 (Get-TrackedCalls 'automations create').Count 'nothing was created'
     Assert-Contains ($plan.remove -join ' ') '<AUTOMATION_ID>'
+}
+
+Test-Case 'automation: an explicit chat results-to is possible but never the default' {
+    $dir = New-TempDir
+    $path = New-TrackedConfigPath -StorePath $dir -Mutate {
+        param($doc)
+        $doc.tracking | Add-Member -NotePropertyName 'resultsTo' -NotePropertyValue 'chat' -Force
+        $doc.tracking | Add-Member -NotePropertyName 'runsIn' -NotePropertyValue 'chat:chat-synthetic-1' -Force
+    }
+    $cfg = Get-TrackingConfig -Path $path
+    Assert-Equal 'chat' $cfg.resultsTo
+    Assert-Equal 'chat:chat-synthetic-1' $cfg.runsIn
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $plan = Get-TrackingAutomationPlan -Config $cfg -Record $record -Script 'x.ps1'
+    $line = $plan.create -join ' '
+    Assert-Contains $line '--runs-in chat:chat-synthetic-1'
+    Assert-Contains $line '--results-to chat'
+}
+
+Test-Case 'config: an unusable runs-in or results-to value is refused' {
+    foreach ($bad in @(@('runsIn', 'somewhere'), @('resultsTo', 'inbox'))) {
+        $path = New-TrackedConfigPath -StorePath ([System.IO.Path]::GetTempPath()) -Mutate {
+            param($doc)
+            $doc.tracking | Add-Member -NotePropertyName $bad[0] -NotePropertyValue $bad[1] -Force
+        }.GetNewClosure()
+        try { [void](Assert-Fails { Get-TrackingConfig -Path $path } 'RLY401') }
+        finally { Remove-Item -LiteralPath $path -Force }
+    }
 }
 
 Test-Case 'automation: a missing bot name is refused before anything is created' {
@@ -1016,10 +1105,24 @@ Test-Case 'automation: the id is read from either create envelope shape' {
     Assert-True $created.confirmed
 }
 
-Test-Case 'automation: a create without an id is a loud stop, not an assumption' {
+Test-Case 'automation: an id-less create is recovered from the listing by its unique name' {
     $dir = New-TempDir
     $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
     $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText)) -CreateWithoutId
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $plan = Get-TrackingAutomationPlan -Config $cfg -Record $record -Script 'x.ps1'
+    $created = Invoke-TrackingAutomationCreate -Config $cfg -Plan $plan -Orca $fake
+    Assert-Equal 'aaaaaaaa-0000-4000-8000-0000000000a1' $created.id
+    Assert-True $created.viaName 'the id came from the listing, not the create reply'
+    Assert-True $created.confirmed
+}
+
+Test-Case 'automation: a create that cannot be found again is a loud stop' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText)) -CreateUnlisted
     $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
     [void](Start-TrackedRequest @trackArgs)
     $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'

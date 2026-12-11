@@ -66,9 +66,12 @@ changes unless a config says so:
   fingerprint, the originating chat, the message anchor, the collected replies
   and the delivery state across a process restart;
 - **one temporary scheduled Orca automation per request** — every minute by
-  default — created only after a confirmed send and removed only after a
-  confirmed handback, or at the documented deadline. No permanent scheduler, no
-  daemon.
+  default, run in a fresh conversation with no result posted anywhere, so the
+  tick stays silent and the answer returns by message reply — created only after
+  a confirmed send and removed only after a confirmed handback, or at the
+  documented deadline. The outcome is written to the local store *before* the
+  removal, because removal also deletes the automation's run history. No
+  permanent scheduler, no daemon.
 
 A config opts in with a `tracking` block; the raw one-shot then refuses that
 file instead of quietly ignoring the block, and the tracked entry point refuses

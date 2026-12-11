@@ -119,3 +119,20 @@ What the help text settled, and what it did not:
   `result.items[]` of `{ automationId, selector, usageSummary }` and an
   `orphanCount`. The trial reads `result.automations[].id` for both its "is it
   listed" check and its removal confirmation, and never touches `items`.
+
+What was then confirmed at runtime, on an isolated throwaway automation that
+touched no website and no external chat (cron `* * * * *`, `--runs-in new`,
+`--results-to none`, scheduled 19:36:00 and dispatched 19:36:04):
+
+- `automations create` really does produce a live rule with that pairing, and a
+  scheduled run **of that bot** can then call `automations remove` on its own
+  exact id and get `ok:true, removed:true`; an independent lookup afterwards
+  found the rule absent and every other rule unchanged. Self-removal is
+  therefore not a hope, it is the mechanism this trial relies on.
+- Because removal also deletes the run history, the local request record has to
+  hold the outcome **before** the removal call. `Relay-Tracked.psm1` saves
+  before removing, and a test asserts the store already says `delivered` when
+  the removal call arrives.
+- The trial plans `--runs-in new --results-to none`, so a one-minute tick never
+  writes into a chat. `--results-to chat` remains available as a setting but is
+  not the default, for the obvious reason.
