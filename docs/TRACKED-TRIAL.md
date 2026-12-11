@@ -600,6 +600,7 @@ whatever it found, and the report separates the two silences:
 | `no_tick_since_created` | no scheduled run has ever read this request: the automation never started, or never ran |
 | `ticks_stopped` | runs were arriving and stopped: the automation was skipped, disabled, edited or removed, or the machine slept through its schedule |
 | `no_progress` | runs keep arriving and the page keeps saying the same thing: the tab may be closed, the page may show another conversation, or the answer is simply still coming |
+| `quota_reported` | runs keep arriving and the page already answered the turn with an explicit limit card: it is not slow, it refused. Only a destination left on the default `report` action can show this, because a closed request is never called stalled |
 
 The thresholds are two optional keys: `stallMinutes` (default: twice the
 schedule's own minute step, never less than three minutes) and `stallTicks`
@@ -831,8 +832,12 @@ which stays the operator's decision. The short version of that recipe:
    and `pageSignal=True`.
 2. `-Mode start` without `-Execute` — names the tab, the fingerprint, the marker
    and the prompt file; types nothing.
-3. One short benign question with `-Execute -CreateAutomation`, then watch
-   `-Mode status` show `ticks`, `send=accepted` and, eventually, `delivered`.
+3. One short but **substantive** benign question with
+   `-Execute -CreateAutomation`, then watch `-Mode status` show `ticks`,
+   `send=accepted` and, eventually, `delivered`. Ask for a small ordinary task
+   (a handful of fictional shelf labels, say) rather than passing a bare test
+   token: a bare token can draw a generic refusal instead of generation, which
+   proves the submission but teaches nothing about completion.
 4. If it goes quiet, `-Mode status` now says whether the runs stopped or the page
    did, which is the whole point of the heartbeat above.
 

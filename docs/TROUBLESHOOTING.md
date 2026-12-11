@@ -223,10 +223,15 @@ that line is page content:
 
 ```text
 req-…  quota_blocked  AGY  origin=orchestration  notified=True  reason=quota_card_in_answer
-    ticks=1 lastTick=just now silent=0 stalled=yes(quota_reported)  send=accepted/ok attempts=1
+    ticks=1 lastTick=just now silent=0 stalled=no  send=accepted/ok attempts=1
     page limit: kind=third_party_usage_limit  model=…  resets in=…  scope=own_turn
     status notice handed back (status): …\replies\req-….status.txt
 ```
+
+A finished request is never called stalled — there is nothing left to wait for. A
+destination left on the default `report` action keeps the request live, and there
+`-Mode status` says `stalled=yes(quota_reported)` while the card is showing, which
+is the reading that tells an operator "the page already refused; it is not slow".
 
 What to do: wait for the window the page named, then start a **new** request. Do
 not retype the old question into the same conversation to "try again" — that is
