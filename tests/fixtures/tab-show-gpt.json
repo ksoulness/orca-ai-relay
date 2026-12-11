@@ -1,0 +1,16 @@
+{
+  "id": "00000000-0000-4000-8000-000000000011",
+  "ok": true,
+  "result": {
+    "tab": {
+      "browserPageId": "44444444-4444-4444-8444-444444444444",
+      "index": 1,
+      "url": "https://web-gpt.example/t/thread-nine",
+      "title": "gpt",
+      "active": false,
+      "worktreeId": "folder:cccccccc-0000-4000-8000-00000000000c",
+      "loaded": true
+    }
+  },
+  "_meta": { "runtimeId": "00000000-0000-4000-8000-0000000000ff" }
+}

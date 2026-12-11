@@ -1,0 +1,17 @@
+{
+  "id": "00000000-0000-4000-8000-000000000014",
+  "ok": true,
+  "result": {
+    "origin": "https://web-muse.example",
+    "url": "https://web-muse.example/chat/session",
+    "title": "Muse",
+    "browserPageId": "99999999-9999-4999-8999-999999999998",
+    "refs": {
+      "e1": { "name": "发消息", "role": "textbox" },
+      "e2": { "name": "发送", "role": "button" }
+    },
+    "removedRefs": [],
+    "snapshot": "- textbox \"发消息\" [ref=e1]\n- button \"发送\" [ref=e2]"
+  },
+  "_meta": { "runtimeId": "00000000-0000-4000-8000-0000000000ff" }
+}

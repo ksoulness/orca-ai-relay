@@ -1,0 +1,17 @@
+{
+  "id": "00000000-0000-4000-8000-000000000013",
+  "ok": true,
+  "result": {
+    "origin": "https://web-gpt.example",
+    "url": "https://web-gpt.example/t/thread-nine",
+    "title": "gpt",
+    "browserPageId": "44444444-4444-4444-8444-444444444444",
+    "refs": {
+      "e1": { "name": "Message gpt", "role": "textbox" },
+      "e2": { "name": "Stop generating", "role": "button" }
+    },
+    "removedRefs": [],
+    "snapshot": "- textbox \"Message gpt\" [ref=e1]\n- button \"Stop generating\" [ref=e2]"
+  },
+  "_meta": { "runtimeId": "00000000-0000-4000-8000-0000000000ff" }
+}

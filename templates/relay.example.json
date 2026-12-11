@@ -1,0 +1,81 @@
+{
+  "worktree": "all",
+  "targets": {
+    "Dot": {
+      "label": "the general web chat the bot answers through",
+      "urlPrefix": "https://web-dot.example/chat/conversation-id",
+      "pageId": "",
+      "worktreeId": "",
+      "composer": {
+        "roleRegex": "^textbox$",
+        "nameRegex": "Message Dot",
+        "index": null
+      },
+      "send": {
+        "key": "Enter"
+      },
+      "reply": {
+        "expression": "(() => { const n = document.querySelectorAll('[data-message-role=assistant]'); return n.length ? n[n.length - 1].innerText : ''; })()",
+        "settleMs": 3000,
+        "pollMs": 2000,
+        "timeoutMs": 240000
+      }
+    },
+    "gpt": {
+      "label": "a second web chat, its own tab and its own composer",
+      "urlPrefix": "https://web-gpt.example/chat/conversation-id",
+      "composer": { "roleRegex": "^textbox$", "nameRegex": "Message gpt" },
+      "reply": {
+        "expression": "(() => { const n = document.querySelectorAll('[data-message-role=assistant]'); return n.length ? n[n.length - 1].innerText : ''; })()"
+      }
+    },
+    "Muse网页": {
+      "label": "the Muse web chat page",
+      "urlPrefix": "https://web-muse.example/chat/conversation-id",
+      "composer": { "roleRegex": "^textbox$", "nameRegex": "Message Muse" },
+      "reply": {
+        "expression": "(() => { const n = document.querySelectorAll('[data-message-role=assistant]'); return n.length ? n[n.length - 1].innerText : ''; })()"
+      }
+    },
+    "Hark": {
+      "label": "the Hark web chat page",
+      "urlPrefix": "https://web-hark.example/chat/conversation-id",
+      "composer": { "roleRegex": "^textbox$", "nameRegex": "Message Hark" },
+      "reply": {
+        "expression": "(() => { const n = document.querySelectorAll('[data-message-role=assistant]'); return n.length ? n[n.length - 1].innerText : ''; })()"
+      }
+    },
+    "AGY": {
+      "label": "the AGY web chat page",
+      "urlPrefix": "https://web-agy.example/chat/conversation-id",
+      "composer": { "roleRegex": "^textbox$", "nameRegex": "Message AGY" },
+      "reply": {
+        "expression": "(() => { const n = document.querySelectorAll('[data-message-role=assistant]'); return n.length ? n[n.length - 1].innerText : ''; })()"
+      }
+    },
+    "Claude": {
+      "label": "the Claude web chat page",
+      "urlPrefix": "https://web-claude.example/chat/conversation-id",
+      "composer": { "roleRegex": "^textbox$", "nameRegex": "Message Claude" },
+      "reply": {
+        "expression": "(() => { const n = document.querySelectorAll('[data-message-role=assistant]'); return n.length ? n[n.length - 1].innerText : ''; })()"
+      }
+    },
+    "豆包": {
+      "label": "the 豆包 web chat page",
+      "urlPrefix": "https://web-doubao.example/chat/conversation-id",
+      "composer": { "roleRegex": "^textbox$", "nameRegex": "发消息" },
+      "reply": {
+        "expression": "(() => { const n = document.querySelectorAll('[data-message-role=assistant]'); return n.length ? n[n.length - 1].innerText : ''; })()"
+      }
+    },
+    "DeepSeek": {
+      "label": "the DeepSeek web chat page",
+      "urlPrefix": "https://web-deepseek.example/chat/conversation-id",
+      "composer": { "roleRegex": "^textbox$", "nameRegex": "Message DeepSeek" },
+      "reply": {
+        "expression": "(() => { const n = document.querySelectorAll('[data-message-role=assistant]'); return n.length ? n[n.length - 1].innerText : ''; })()"
+      }
+    }
+  }
+}

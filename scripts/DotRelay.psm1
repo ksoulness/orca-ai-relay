@@ -1,7 +1,7 @@
 #requires -Version 7.0
 <#
 DotRelay - one-shot message forwarding to one explicitly selected, already
-logged-in web "dot" tab inside Orca's embedded browser.
+logged-in web chat tab inside Orca's embedded browser.
 
 Design rules enforced here (see docs/SAFETY.md):
   * The forwarded body is DATA. This module never evaluates, parses as a
@@ -9,6 +9,9 @@ Design rules enforced here (see docs/SAFETY.md):
     through stdin (fill --value-stdin) and to the reply call through a file
     (--body-file / --text-file). The forwarded text is never run as code and
     is never interpolated into a shell command line.
+  * Destinations are configuration, not code. Adding, changing or removing a
+    web target is a config edit; a run names exactly one configured
+    destination and an unknown, removed or ambiguous name stops the run.
   * Exactly one tab may match. Zero or several matches is a hard stop; the
     module never guesses between candidates.
   * A reply is only sent after a NEW answer appeared and stopped changing.
@@ -24,6 +27,12 @@ function Get-RelayField {
     return $prop.Value
 }
 
+function Get-RelayKeyNames {
+    param($Object)
+    if ($null -eq $Object) { return @() }
+    return @($Object.PSObject.Properties | ForEach-Object { $_.Name })
+}
+
 function New-RelayFailure {
     param([Parameter(Mandatory)][string]$Code, [Parameter(Mandatory)][string]$Message)
     $exception = [System.InvalidOperationException]::new("${Code}: $Message")
@@ -36,6 +45,25 @@ function Get-RelayErrorCode {
     $match = [regex]::Match($Message, '^RLY(\d{3}):')
     if ($match.Success) { return [int]$match.Groups[1].Value }
     return -1
+}
+
+function Assert-RelayAllowedKeys {
+    <#
+      Fail closed on unknown keys. A key that was removed, renamed or
+      misspelled must stop the run instead of being ignored: an ignored key is
+      a setting the operator believes is in force but is not.
+    #>
+    param($Object, [string[]]$Allowed, [Parameter(Mandatory)][string]$Where)
+    if ($null -eq $Object) { return }
+    if ($Object -isnot [System.Management.Automation.PSCustomObject]) {
+        throw (New-RelayFailure 'RLY115' "$Where must be a JSON object of settings")
+    }
+    $sorted = (($Allowed | Sort-Object) -join ', ')
+    foreach ($name in (Get-RelayKeyNames $Object)) {
+        if ($Allowed -notcontains $name) {
+            throw (New-RelayFailure 'RLY115' "$Where has an unsupported key '$name' (allowed: $sorted); an unknown or removed key is refused, never ignored")
+        }
+    }
 }
 
 function Invoke-OrcaCommand {
@@ -90,37 +118,36 @@ function ConvertFrom-RelayEnvelope {
     return (Get-RelayField $envelope 'result')
 }
 
-function Get-RelayConfig {
+function New-RelayTargetDefinition {
     <#
-      Loads and normalises dot-relay.json. Every site-specific value has to be
-      supplied by the operator; nothing site-specific is baked into this repo.
+      Normalises one destination. Every site-specific value has to be supplied
+      by the operator; nothing site-specific is baked into this repo. A
+      destination is self-contained on purpose: it carries its own URL prefix,
+      pane pin, composer and answer expression, so two destinations on the same
+      machine never share a guess.
     #>
-    param([Parameter(Mandatory)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        throw (New-RelayFailure 'RLY101' "config file not found: $Path")
+    param([Parameter(Mandatory)][string]$Name, $Node, [Parameter(Mandatory)][string]$Where)
+
+    if ([string]::IsNullOrWhiteSpace($Name) -or $Name -cne $Name.Trim() -or $Name -match '[\x00-\x1f]') {
+        throw (New-RelayFailure 'RLY117' "destination name '$Name' is not usable: it must be non-empty, without surrounding whitespace or control characters")
     }
-    $raw = Get-Content -LiteralPath $Path -Raw
-    $doc = $null
-    try { $doc = $raw | ConvertFrom-Json -Depth 32 }
-    catch { throw (New-RelayFailure 'RLY102' "config file is not valid JSON: $Path") }
 
-    $dot = Get-RelayField $doc 'dot'
-    $composer = Get-RelayField $doc 'composer'
-    $reply = Get-RelayField $doc 'reply'
-    $send = Get-RelayField $doc 'send'
+    Assert-RelayAllowedKeys -Object $Node -Allowed @('urlPrefix', 'label', 'pageId', 'worktreeId', 'composer', 'send', 'reply') -Where $Where
 
-    $urlPrefix = [string](Get-RelayField $dot 'urlPrefix')
+    $urlPrefix = [string](Get-RelayField $Node 'urlPrefix')
     if ([string]::IsNullOrWhiteSpace($urlPrefix)) {
-        throw (New-RelayFailure 'RLY103' 'dot.urlPrefix is required: the exact URL prefix of your logged-in dot conversation')
+        throw (New-RelayFailure 'RLY103' "$Where.urlPrefix is required: the exact URL prefix of that signed-in web chat")
     }
+
+    $reply = Get-RelayField $Node 'reply'
+    Assert-RelayAllowedKeys -Object $reply -Allowed @('expression', 'settleMs', 'pollMs', 'timeoutMs') -Where "$Where.reply"
     $expression = [string](Get-RelayField $reply 'expression')
     if ([string]::IsNullOrWhiteSpace($expression)) {
-        throw (New-RelayFailure 'RLY104' 'reply.expression is required: a page-context expression that returns the last dot answer as text')
+        throw (New-RelayFailure 'RLY104' "$Where.reply.expression is required: a page-context expression that returns that chat's last answer as text")
     }
 
-    $worktree = [string](Get-RelayField $doc 'worktree')
-    if ([string]::IsNullOrWhiteSpace($worktree)) { $worktree = 'all' }
-
+    $composer = Get-RelayField $Node 'composer'
+    Assert-RelayAllowedKeys -Object $composer -Allowed @('roleRegex', 'nameRegex', 'index') -Where "$Where.composer"
     $roleRegex = [string](Get-RelayField $composer 'roleRegex')
     if ([string]::IsNullOrWhiteSpace($roleRegex)) { $roleRegex = '^textbox$' }
     $nameRegex = [string](Get-RelayField $composer 'nameRegex')
@@ -128,6 +155,8 @@ function Get-RelayConfig {
     $index = $null
     if ($null -ne $indexRaw) { $index = [int]$indexRaw }
 
+    $send = Get-RelayField $Node 'send'
+    Assert-RelayAllowedKeys -Object $send -Allowed @('key', 'ref') -Where "$Where.send"
     $sendKey = [string](Get-RelayField $send 'key')
     if ([string]::IsNullOrWhiteSpace($sendKey)) { $sendKey = 'Enter' }
     $sendRef = [string](Get-RelayField $send 'ref')
@@ -137,10 +166,11 @@ function Get-RelayConfig {
     $timeoutMs = [int](Get-RelayField $reply 'timeoutMs'); if ($timeoutMs -le 0) { $timeoutMs = 240000 }
 
     return [pscustomobject]@{
-        worktree        = $worktree
+        name            = $Name
+        label           = [string](Get-RelayField $Node 'label')
         urlPrefix       = $urlPrefix
-        pageId          = [string](Get-RelayField $dot 'pageId')
-        worktreeId      = [string](Get-RelayField $dot 'worktreeId')
+        pageId          = [string](Get-RelayField $Node 'pageId')
+        worktreeId      = [string](Get-RelayField $Node 'worktreeId')
         composerRole    = $roleRegex
         composerName    = $nameRegex
         composerIndex   = $index
@@ -151,6 +181,118 @@ function Get-RelayConfig {
         pollMs          = $pollMs
         timeoutMs       = $timeoutMs
     }
+}
+
+function Get-RelayConfig {
+    <#
+      Loads and normalises the relay config. Two shapes are accepted:
+
+        targets   a map of destination name to settings; any number of
+                  destinations, added and removed by editing this map alone
+        dot       the original single-destination shape, with the shared
+                  composer/send/reply blocks beside it
+
+      The two shapes never coexist: a config that carries both is ambiguous and
+      is refused, so a stale `dot` block can never silently steer a run that
+      meant to name an explicit destination.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw (New-RelayFailure 'RLY101' "config file not found: $Path")
+    }
+    $raw = Get-Content -LiteralPath $Path -Raw
+    $doc = $null
+    try { $doc = $raw | ConvertFrom-Json -Depth 32 }
+    catch { throw (New-RelayFailure 'RLY102' "config file is not valid JSON: $Path") }
+
+    $targetsNode = Get-RelayField $doc 'targets'
+    $dotNode = Get-RelayField $doc 'dot'
+    if ($null -ne $targetsNode -and $null -ne $dotNode) {
+        throw (New-RelayFailure 'RLY113' 'the config has both a targets map and a dot block; keep exactly one shape, moving the dot block to targets.dot if you meant a destination named dot')
+    }
+
+    if ($null -ne $targetsNode) {
+        Assert-RelayAllowedKeys -Object $doc -Allowed @('worktree', 'targets') -Where 'config'
+        if ($targetsNode -isnot [System.Management.Automation.PSCustomObject]) {
+            throw (New-RelayFailure 'RLY114' 'targets must be a JSON object that maps each destination name to its own settings')
+        }
+        $names = @(Get-RelayKeyNames $targetsNode)
+        if ($names.Count -eq 0) {
+            throw (New-RelayFailure 'RLY116' 'targets is empty: configure at least one destination, or the relay has nowhere to carry a message')
+        }
+        $list = New-Object System.Collections.Generic.List[object]
+        foreach ($name in $names) {
+            $list.Add((New-RelayTargetDefinition -Name $name -Node (Get-RelayField $targetsNode $name) -Where "targets.$name"))
+        }
+        $targets = $list.ToArray()
+    }
+    else {
+        Assert-RelayAllowedKeys -Object $doc -Allowed @('worktree', 'dot', 'composer', 'send', 'reply') -Where 'config'
+        if ($null -eq $dotNode) {
+            throw (New-RelayFailure 'RLY103' 'the config has no destinations: add a targets map, or the single dot block with dot.urlPrefix')
+        }
+        Assert-RelayAllowedKeys -Object $dotNode -Allowed @('urlPrefix', 'pageId', 'worktreeId') -Where 'dot'
+        $legacy = [ordered]@{
+            urlPrefix  = Get-RelayField $dotNode 'urlPrefix'
+            pageId     = Get-RelayField $dotNode 'pageId'
+            worktreeId = Get-RelayField $dotNode 'worktreeId'
+            composer   = Get-RelayField $doc 'composer'
+            send       = Get-RelayField $doc 'send'
+            reply      = Get-RelayField $doc 'reply'
+        }
+        $targets = @(New-RelayTargetDefinition -Name 'dot' -Node ([pscustomobject]$legacy) -Where 'dot')
+    }
+
+    $worktree = [string](Get-RelayField $doc 'worktree')
+    if ([string]::IsNullOrWhiteSpace($worktree)) { $worktree = 'all' }
+
+    $config = [pscustomobject]@{
+        worktree    = $worktree
+        targets     = @($targets)
+        targetNames = @($targets | ForEach-Object { $_.name })
+    }
+
+    # Single-destination aliases, so a legacy config keeps the flat shape that
+    # older callers and docs use. They stay empty when several destinations
+    # exist, because then no single value would be true.
+    $only = $null
+    if (@($targets).Count -eq 1) { $only = @($targets)[0] }
+    foreach ($field in @('urlPrefix', 'pageId', 'worktreeId', 'composerRole', 'composerName', 'composerIndex',
+            'sendKey', 'sendRef', 'replyExpression', 'settleMs', 'pollMs', 'timeoutMs')) {
+        $value = if ($null -ne $only) { Get-RelayField $only $field } else { if ($field -in @('settleMs', 'pollMs', 'timeoutMs', 'composerIndex')) { $null } else { '' } }
+        $config | Add-Member -NotePropertyName $field -NotePropertyValue $value
+    }
+    return $config
+}
+
+function Resolve-RelayTarget {
+    <#
+      The only place a destination is chosen. The name must match one
+      configured destination exactly, whole and complete: no prefix, no
+      substring, no wildcard, no fallback to whichever destination is
+      configured or open. A single-destination config may omit the name, which
+      is what keeps the original one-dot setup working unchanged.
+    #>
+    param([Parameter(Mandatory)]$Config, [string]$Destination)
+    $targets = @(Get-RelayField $Config 'targets')
+    if ($targets.Count -eq 0) {
+        throw (New-RelayFailure 'RLY116' 'no destinations are configured; there is nowhere to carry this message')
+    }
+    if ([string]::IsNullOrWhiteSpace($Destination)) {
+        if ($targets.Count -eq 1) { return $targets[0] }
+        $names = ($targets | ForEach-Object { "  - {0}" -f $_.name }) -join "`n"
+        throw (New-RelayFailure 'RLY112' ("{0} destinations are configured, so name exactly one with -Destination:$`n{1}" -f $targets.Count, $names))
+    }
+    $hits = @($targets | Where-Object { $_.name -eq $Destination })
+    if ($hits.Count -eq 0) {
+        $names = ($targets | ForEach-Object { "  - {0}" -f $_.name }) -join "`n"
+        throw (New-RelayFailure 'RLY110' ("destination '$Destination' is not configured; refusing to fall back to another destination. Configured destinations:`n{0}" -f $names))
+    }
+    if ($hits.Count -gt 1) {
+        $names = ($hits | ForEach-Object { $_.name }) -join "', '"
+        throw (New-RelayFailure 'RLY111' "destination '$Destination' matches several configured names ('$names'); destination names must be distinguishable without relying on letter case")
+    }
+    return $hits[0]
 }
 
 function Select-DotTab {
@@ -179,7 +321,7 @@ function Select-DotTab {
     if (-not [string]::IsNullOrWhiteSpace($PageId)) {
         $pinned = @($candidates | Where-Object { [string](Get-RelayField $_ 'browserPageId') -eq $PageId })
         if ($pinned.Count -eq 1) { return $pinned[0] }
-        throw (New-RelayFailure 'RLY010' "the pinned dot.pageId is not open at $UrlPrefix in the configured worktree; refusing to guess")
+        throw (New-RelayFailure 'RLY010' "this destination's pinned pageId is not open at $UrlPrefix in the configured worktree; refusing to guess")
     }
 
     if ($candidates.Count -eq 1) { return $candidates[0] }
@@ -187,7 +329,7 @@ function Select-DotTab {
         throw (New-RelayFailure 'RLY012' "no browser tab matches $UrlPrefix in the configured worktree")
     }
     $described = ($candidates | ForEach-Object { "  - page {0} ({1})" -f (Get-RelayField $_ 'browserPageId'), [string](Get-RelayField $_ 'url') }) -join "`n"
-    throw (New-RelayFailure 'RLY013' ("{0} tabs match {1}; pin dot.pageId (or dot.worktreeId) so exactly one is selected:`n{2}" -f $candidates.Count, $UrlPrefix, $described))
+    throw (New-RelayFailure 'RLY013' ("{0} tabs match {1}; pin this destination's pageId (or its worktreeId) so exactly one is selected:`n{2}" -f $candidates.Count, $UrlPrefix, $described))
 }
 
 function Select-ComposerRef {
@@ -307,14 +449,16 @@ function Get-RelayReplyText {
 
 function Invoke-DotRelay {
     <#
-      One-shot relay. With -NoSend nothing is typed and no reply is sent: it
-      resolves the tab, the composer and the reply target, then returns the
-      exact command sequence it would run.
+      One-shot relay to one named destination. With -NoSend nothing is typed
+      and no reply is sent: it resolves the destination, the tab, the composer
+      and the reply target, then returns the exact command sequence it would
+      run.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][string]$Body,
+        [string]$Destination,
         [ValidateSet('stdout', 'orchestration', 'bot-thread')][string]$Source = 'stdout',
         [string]$MessageId,
         [string]$From,
@@ -327,16 +471,18 @@ function Invoke-DotRelay {
     }
     if ($null -eq $Orca) { $Orca = ${function:Invoke-OrcaCommand} }
 
-    # Fail on a bad reply destination before anything reaches the page.
+    # Fail on an unknown destination and on a bad reply destination before
+    # anything reaches the page: neither may be discovered half way through.
+    $dest = Resolve-RelayTarget -Config $Config -Destination $Destination
     $target = New-ReplyTarget -Source $Source -MessageId $MessageId -From $From
 
     $worktree = [string](Get-RelayField $Config 'worktree')
-    $urlPrefix = [string](Get-RelayField $Config 'urlPrefix')
-    $pageIdPin = [string](Get-RelayField $Config 'pageId')
-    $worktreeIdPin = [string](Get-RelayField $Config 'worktreeId')
-    $expression = [string](Get-RelayField $Config 'replyExpression')
+    $urlPrefix = [string](Get-RelayField $dest 'urlPrefix')
+    $pageIdPin = [string](Get-RelayField $dest 'pageId')
+    $worktreeIdPin = [string](Get-RelayField $dest 'worktreeId')
+    $expression = [string](Get-RelayField $dest 'replyExpression')
 
-    # 1. Locate the tab inside the configured scope only.
+    # 1. Locate this destination's tab inside the configured scope only.
     $tabsRaw = Invoke-RelayOrca -Orca $Orca -Argv @('tab', 'list', '--worktree', $worktree, '--json')
     $tabsResult = ConvertFrom-RelayEnvelope -Json $tabsRaw -What 'orca tab list'
     $tabs = @(Get-RelayField $tabsResult 'tabs')
@@ -360,16 +506,16 @@ function Invoke-DotRelay {
     $refs = Get-RelayField $snapshot 'refs'
     if ($null -eq $refs) { throw (New-RelayFailure 'RLY023' 'the snapshot contained no element refs') }
     $composer = Select-ComposerRef -Refs $refs `
-        -RoleRegex ([string](Get-RelayField $Config 'composerRole')) `
-        -NameRegex ([string](Get-RelayField $Config 'composerName')) `
-        -Index (Get-RelayField $Config 'composerIndex')
+        -RoleRegex ([string](Get-RelayField $dest 'composerRole')) `
+        -NameRegex ([string](Get-RelayField $dest 'composerName')) `
+        -Index (Get-RelayField $dest 'composerIndex')
     $composerRef = "@$($composer.ref)"
 
     # 4. Baseline: the last answer that already exists, so only a NEW one counts.
     $baseline = Get-RelayReplyText -Orca $Orca -PageId $pageId -Expression $expression
 
-    $sendKey = [string](Get-RelayField $Config 'sendKey')
-    $sendRef = [string](Get-RelayField $Config 'sendRef')
+    $sendKey = [string](Get-RelayField $dest 'sendKey')
+    $sendRef = [string](Get-RelayField $dest 'sendRef')
     $submitArgv = if ([string]::IsNullOrWhiteSpace($sendRef)) {
         @('keypress', '--page', $pageId, '--key', $sendKey)
     }
@@ -381,6 +527,8 @@ function Invoke-DotRelay {
     $pollArgv = @('eval', '--page', $pageId, '--expression', $expression, '--json')
 
     $resolution = [pscustomobject]@{
+        destination  = [string](Get-RelayField $dest 'name')
+        label        = [string](Get-RelayField $dest 'label')
         pageId       = $pageId
         url          = $shownUrl
         worktreeId   = [string](Get-RelayField $shown 'worktreeId')
@@ -425,9 +573,9 @@ function Invoke-DotRelay {
     $replyText = Get-SettledReply -Poll {
         Get-RelayReplyText -Orca $Orca -PageId $pageId -Expression $expression
     } -Baseline $baseline `
-        -TimeoutMs ([int](Get-RelayField $Config 'timeoutMs')) `
-        -PollMs ([int](Get-RelayField $Config 'pollMs')) `
-        -SettleMs ([int](Get-RelayField $Config 'settleMs'))
+        -TimeoutMs ([int](Get-RelayField $dest 'timeoutMs')) `
+        -PollMs ([int](Get-RelayField $dest 'pollMs')) `
+        -SettleMs ([int](Get-RelayField $dest 'settleMs'))
 
     if ([string]::IsNullOrWhiteSpace($replyText)) {
         throw (New-RelayFailure 'RLY302' 'the dot answer was empty; nothing was relayed')
@@ -436,7 +584,7 @@ function Invoke-DotRelay {
     # 8. Hand the answer back, verbatim, to the original requester.
     $outPath = $ReplyPath
     if ([string]::IsNullOrWhiteSpace($outPath)) {
-        $outPath = Join-Path ([System.IO.Path]::GetTempPath()) ("dot-relay-reply-{0}.txt" -f ([guid]::NewGuid().ToString('n')))
+        $outPath = Join-Path ([System.IO.Path]::GetTempPath()) ("relay-reply-{0}.txt" -f ([guid]::NewGuid().ToString('n')))
     }
     $outDir = Split-Path -Parent $outPath
     if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
@@ -459,6 +607,7 @@ function Invoke-DotRelay {
 }
 
 Export-ModuleMember -Function Get-RelayField, New-RelayFailure, Get-RelayErrorCode,
-Invoke-OrcaCommand, Invoke-RelayOrca, ConvertFrom-RelayEnvelope, Get-RelayConfig,
+Get-RelayKeyNames, Assert-RelayAllowedKeys, Invoke-OrcaCommand, Invoke-RelayOrca,
+ConvertFrom-RelayEnvelope, New-RelayTargetDefinition, Get-RelayConfig, Resolve-RelayTarget,
 Select-DotTab, Select-ComposerRef, Get-SettledReply, New-ReplyTarget,
 Get-RelayReplyText, Invoke-DotRelay

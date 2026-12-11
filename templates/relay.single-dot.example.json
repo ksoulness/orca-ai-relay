@@ -1,20 +1,20 @@
 {
   "worktree": "all",
   "dot": {
-    "urlPrefix": "https://web-dot.example/dots/conversation-id",
+    "urlPrefix": "https://web-dot.example/chat/conversation-id",
     "pageId": "",
     "worktreeId": ""
   },
   "composer": {
     "roleRegex": "^textbox$",
-    "nameRegex": "Message dot",
+    "nameRegex": "Message Dot",
     "index": null
   },
   "send": {
     "key": "Enter"
   },
   "reply": {
-    "expression": "",
+    "expression": "(() => { const n = document.querySelectorAll('[data-message-role=assistant]'); return n.length ? n[n.length - 1].innerText : ''; })()",
     "settleMs": 3000,
     "pollMs": 2000,
     "timeoutMs": 240000
