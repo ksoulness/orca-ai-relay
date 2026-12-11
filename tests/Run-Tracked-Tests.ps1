@@ -139,6 +139,9 @@ function New-TrackedFake {
         [string[]]$QuotaPages = @(),
         [string]$TabsFixture = 'tabs-one.json',
         [string]$VerifyFixture = 'verify-empty.json',
+        # Reads of the composer after the submit come from their own queue too,
+        # so a test can answer "still holds text" once and "empty" afterwards.
+        [string[]]$VerifyPages = @(),
         [string[]]$Automations = @(),
         [switch]$ReplyFails,
         [switch]$CreateWithoutId,
@@ -156,6 +159,8 @@ function New-TrackedFake {
         quotaIndex         = 0
         tabs               = Get-FixtureText $TabsFixture
         verify             = Get-FixtureText $VerifyFixture
+        verifyPages        = @($VerifyPages)
+        verifyIndex        = 0
         snapshot           = Get-FixtureText 'snapshot-dot.json'
         automations        = @($Automations)
         replyFails         = [bool]$ReplyFails
@@ -192,7 +197,13 @@ function New-TrackedFake {
                 break
             }
             '^snapshot' { $state.snapshot; break }
-            '^get ' { $state.verify; break }
+            '^get ' {
+                if ($state.verifyPages.Count -eq 0) { $state.verify; break }
+                $answer = $state.verifyPages[[Math]::Min($state.verifyIndex, $state.verifyPages.Count - 1)]
+                $state.verifyIndex++
+                $answer
+                break
+            }
             '^eval ' {
                 # The classifier is identifiable by its own source, which is what
                 # the module substitutes a selector into.
@@ -1955,6 +1966,88 @@ Test-Case 'native start: no new turn is an uncertain dispatch, and two are refus
     Assert-Equal 'failed' (Get-TestRecord -StorePath $dir2 -RequestId 'req-synthetic-1').state
 }
 
+Test-Case 'native start: a page whose window shrank below the baseline still finds our turn' {
+    # A live page kept only its three newest turns by the time the question came
+    # back, so "the turn beyond the baseline count" was no longer a position. The
+    # newest rendered turn is this question and it is not the turn that was newest
+    # at the baseline, which is the one identity a sliding window still leaves.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-NativeSummaryConfigPath -StorePath $dir)
+    $older = @(1..8 | ForEach-Object { "older turn $_" })
+    $fake = New-TrackedFake -Pages @(
+        (New-PageModel -Turns $older),
+        (New-PageModel -Turns @($older[5], $older[6], $script:NativeBody) -Answers @('a', 'b', 'done') -AnswerTurns @(0, 1, 2))
+    )
+    $startArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Body $script:NativeBody -Send
+    $result = Start-TrackedRequest @startArgs
+    Assert-Equal 'sent' $result.state 'the send is proven even though the window moved'
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 2 $record.anchor.turnIndex 'the newest rendered turn is ours'
+    Assert-Equal 8 $record.anchor.baselineTurnCount
+    Assert-True (-not [string]::IsNullOrWhiteSpace($record.anchor.baselineLastTurnHash)) 'the baseline keeps the hash it needs for a shrunk window'
+    Assert-Equal 1 (Get-TrackedCalls 'fill ').Count 'still one send'
+}
+
+Test-Case 'native start: a shrunken window holding only the identical older question is refused' {
+    # Without the baseline hash the newest turn could be the same question asked
+    # before. Here it is exactly that: refused, never guessed, never resent.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-NativeSummaryConfigPath -StorePath $dir)
+    $older = @(1..8 | ForEach-Object { "older turn $_" })
+    $fake = New-TrackedFake -Pages @(
+        (New-PageModel -Turns @($older[0..6] + @($script:NativeBody)) -Answers @('old') -AnswerTurns @(7)),
+        (New-PageModel -Turns @($older[6], $script:NativeBody) -Answers @('done') -AnswerTurns @(1))
+    )
+    $startArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Body $script:NativeBody -Send
+    [void](Assert-Fails { Start-TrackedRequest @startArgs } 'RLY431')
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 'uncertain_dispatch' $record.state
+    Assert-Equal 1 (Get-TrackedCalls 'keypress').Count 'never resent'
+}
+
+Test-Case 'start: a composer that clears just after the submit is not a refusal' {
+    # A live page cleared its box a beat after Enter. One read called that an
+    # unconfirmed send and closed a request whose question was on the page; the
+    # check is now a short poll, and it still never fills or presses twice.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $pages = @(
+        (New-PageModel -Turns @('older', $script:TurnText))
+    )
+    $fake = New-TrackedFake -Pages $pages -VerifyPages @(
+        (Get-FixtureText 'verify-not-empty.json'),
+        (Get-FixtureText 'verify-empty.json')
+    )
+    $slept = New-Object System.Collections.Generic.List[int]
+    $startArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Body 'Synthetic question.' -Send
+    $startArgs['Sleep'] = { param($ms) $slept.Add([int]$ms) }.GetNewClosure()
+    $result = Start-TrackedRequest @startArgs
+    Assert-Equal 'sent' $result.state 'the late-cleared composer is read as accepted'
+    Assert-Equal 2 (Get-TrackedCalls 'get ').Count 'the composer was re-read instead of believed once'
+    Assert-Equal 1 (Get-TrackedCalls 'fill ').Count 'never filled twice'
+    Assert-Equal 1 (Get-TrackedCalls 'keypress').Count 'never pressed twice'
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-True ([bool]$record.send.verifiedEmpty) 'the empty composer is what was recorded'
+}
+
+Test-Case 'start: a composer that keeps its text is still an unconfirmed send' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(
+        (New-PageModel -Turns @('older')),
+        (New-PageModel -Turns @('older'))
+    ) -VerifyFixture 'verify-not-empty.json'
+    $slept = New-Object System.Collections.Generic.List[int]
+    $startArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Body 'Synthetic question.' -Send
+    $startArgs['Sleep'] = { param($ms) $slept.Add([int]$ms) }.GetNewClosure()
+    [void](Assert-Fails { Start-TrackedRequest @startArgs } 'RLY200')
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 'sending' $record.state
+    Assert-Equal 'unconfirmed_composer' $record.send.outcome
+    Assert-Equal 1 (Get-TrackedCalls 'fill ').Count 'never resent'
+    Assert-True ($slept.Count -ge 1) 'the poll waited between reads'
+}
+
 Test-Case 'native tick: a complete card is delivered with its sections intact' {
     $dir = New-TempDir
     $started = New-NativeStartedRequest -StorePath $dir -ConfigPath (New-NativeSummaryConfigPath -StorePath $dir)
@@ -2745,3 +2838,5 @@ if ($script:Failed -gt 0) {
     exit 1
 }
 exit 0
+
+

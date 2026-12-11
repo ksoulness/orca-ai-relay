@@ -821,6 +821,50 @@ function Get-TrackingTextHash {
     return (-join ($hash[0..7] | ForEach-Object { $_.ToString('x2') }))
 }
 
+function Select-TrackingNativeAnchor {
+    <#
+      Which user turn of a native-summary page is this request's own question.
+
+      The question goes out exactly as written and nothing is appended, so the
+      only identity it has is where it sits. Two readings of "where" are honest,
+      in this order:
+
+      1. the readable one: a turn beyond the baseline count whose text is this
+         question, because that turn did not exist before the send;
+      2. the one a sliding window forces: when the page renders no more turns
+         than the baseline count, position is gone, so the newest rendered turn
+         counts only if it is this question *and* it is not the turn that was
+         newest at the baseline (that one is hashed on the record). An identical
+         older question therefore cannot be picked: at the baseline it either sat
+         below the count or was that newest turn.
+
+      Anything else returns nothing, which the caller turns into "the dispatch is
+      uncertain" rather than a guess.
+    #>
+    param(
+        [string[]]$Turns = @(),
+        [int]$BaselineTurnCount = -1,
+        [string]$BaselineLastTurnHash = '',
+        [string]$BodyComparable = ''
+    )
+    $all = @($Turns)
+    $found = @()
+    for ($i = [Math]::Max(0, $BaselineTurnCount); $i -lt $all.Count; $i++) {
+        if ((ConvertTo-TrackingComparableText -Text ([string]$all[$i])) -ceq $BodyComparable) { $found += $i }
+    }
+    if ($found.Count -gt 0) { return $found }
+    if ($BaselineTurnCount -lt 0 -or $all.Count -eq 0 -or $all.Count -gt $BaselineTurnCount) { return @() }
+
+    $last = $all.Count - 1
+    $comparable = ConvertTo-TrackingComparableText -Text ([string]$all[$last])
+    if ($comparable -cne $BodyComparable) { return @() }
+    # Without the baseline hash there is nothing to prove this turn is new, so the
+    # window reading is not available and the caller says so instead of guessing.
+    if ([string]::IsNullOrWhiteSpace($BaselineLastTurnHash)) { return @() }
+    if ((Get-TrackingTextHash ([string]$all[$last])) -eq $BaselineLastTurnHash) { return @() }
+    return @($last)
+}
+
 function New-TrackingRecord {
     param(
         [Parameter(Mandatory)]$Config,
@@ -843,6 +887,12 @@ function New-TrackingRecord {
         [string]$CompletionMode = 'marker',
         [int[]]$ExpectedLists = @(),
         [int]$BaselineTurnCount = -1,
+        # The newest user turn's hash at the moment the baseline was read. The
+        # count alone is not enough on a page that renders a sliding window: once
+        # enough old turns are dropped, "beyond the baseline count" is no longer a
+        # position, and this hash is what still separates this question from an
+        # identical older one.
+        [string]$BaselineLastTurnHash = '',
         [datetime]$Now = (Get-Date)
     )
     $deadline = $Now.AddMilliseconds($DeadlineMs)
@@ -872,6 +922,7 @@ function New-TrackingRecord {
             turnHash    = ''
             confirmedAt = ''
             baselineTurnCount = $BaselineTurnCount
+            baselineLastTurnHash = $BaselineLastTurnHash
         }
         send                    = [pscustomobject]@{
             attempts     = 0
@@ -2032,6 +2083,11 @@ function Start-TrackedRequest {
         [scriptblock]$Sleep = { param($ms) Start-Sleep -Milliseconds $ms },
         [int]$ConfirmMs = 15000,
         [int]$ConfirmPollMs = 1000,
+        # How many reads of the composer may be spent proving it is empty again,
+        # and how long to wait between them. A page that clears its box a beat
+        # after the submit is not a refusal; a page that keeps the text is.
+        [int]$ComposerVerifyPolls = 4,
+        [int]$ComposerVerifyPollMs = 400,
         [string]$RequestId,
         [byte[]]$MarkerBytes
     )
@@ -2079,10 +2135,13 @@ function Start-TrackedRequest {
     # Baseline identity for the native path: how many user turns exist right now,
     # read before anything is typed.
     $baselineTurnCount = -1
+    $baselineLastTurnHash = ''
     if ($isNativeSummary) {
         $preRead = [string](Get-RelayField $observeNode 'readExpression')
         $preModel = Read-TrackingPageModel -Orca $Orca -PageId $binding.pageId -ReadExpression $preRead
-        $baselineTurnCount = @($preModel.turns).Count
+        $preTurns = @($preModel.turns)
+        $baselineTurnCount = $preTurns.Count
+        if ($baselineTurnCount -gt 0) { $baselineLastTurnHash = Get-TrackingTextHash ([string]$preTurns[$baselineTurnCount - 1]) }
     }
     $id = if ([string]::IsNullOrWhiteSpace($RequestId)) { 'req-' + [guid]::NewGuid().ToString('n').Substring(0, 20) } else { $RequestId }
 
@@ -2096,7 +2155,8 @@ function Start-TrackedRequest {
         -Marker $marker -PromptPath $promptPath -Body $Body -PageId $binding.pageId `
         -Origin $origin -DeadlineMs ([int](Get-RelayField $Config 'deadlineMs')) `
         -LateGraceMs ([int](Get-RelayField $Config 'lateGraceMs')) -Now $Now `
-        -CompletionMode $completionMode -ExpectedLists $expectedLists -BaselineTurnCount $baselineTurnCount
+        -CompletionMode $completionMode -ExpectedLists $expectedLists -BaselineTurnCount $baselineTurnCount `
+        -BaselineLastTurnHash $baselineLastTurnHash
     Add-TrackingEvent -Record $record -Code 'planned' -Detail ("destination {0}, conversation bound" -f [string](Get-RelayField $target 'name')) -Now $Now
 
     $storeRequests = @(Get-RelayField $store 'requests')
@@ -2168,8 +2228,17 @@ function Start-TrackedRequest {
     [void](Invoke-RelayOrca -Orca $Orca -Argv @('fill', '--page', $binding.pageId, '--element', $composerRef, '--value-stdin') -Stdin $prompt)
     [void](Invoke-RelayOrca -Orca $Orca -Argv $submitArgv)
 
-    $verifyRaw = Invoke-RelayOrca -Orca $Orca -Argv @('get', '--what', 'value', '--page', $binding.pageId, '--element', $composerRef, '--json')
-    $remaining = [string](Get-RelayField (ConvertFrom-RelayEnvelope -Json $verifyRaw -What 'orca get value') 'value')
+    # An empty composer is the proof that the submit landed, but a page may clear
+    # it a beat after the key press: one read would call that a refusal and close
+    # a request whose question is on the page. So it is a short poll. Nothing is
+    # ever submitted twice here - the poll reads, it never fills or presses.
+    $remaining = ''
+    for ($verifyAttempt = 0; $verifyAttempt -lt $ComposerVerifyPolls; $verifyAttempt++) {
+        $verifyRaw = Invoke-RelayOrca -Orca $Orca -Argv @('get', '--what', 'value', '--page', $binding.pageId, '--element', $composerRef, '--json')
+        $remaining = [string](Get-RelayField (ConvertFrom-RelayEnvelope -Json $verifyRaw -What 'orca get value') 'value')
+        if ([string]::IsNullOrWhiteSpace($remaining)) { break }
+        if ($verifyAttempt -lt ($ComposerVerifyPolls - 1)) { & $Sleep $ComposerVerifyPollMs }
+    }
     if (-not [string]::IsNullOrWhiteSpace($remaining)) {
         Set-TrackedPath -Record $record -Path 'send.detail' -Value 'composer still held text after submit'
         Set-TrackedPath -Record $record -Path 'send.outcome' -Value 'unconfirmed_composer'
@@ -2201,12 +2270,10 @@ function Start-TrackedRequest {
         $turnsFound = 0
         $anchor = -1
         if ($isNativeSummary) {
-            for ($i = [Math]::Max(0, $baselineTurnCount); $i -lt $turns.Count; $i++) {
-                if ((ConvertTo-TrackingComparableText -Text ([string]$turns[$i])) -ceq $bodyComparable) {
-                    $turnsFound++
-                    $anchor = $i
-                }
-            }
+            $nativeAnchor = @(Select-TrackingNativeAnchor -Turns $turns -BaselineTurnCount $baselineTurnCount `
+                    -BaselineLastTurnHash $baselineLastTurnHash -BodyComparable $bodyComparable)
+            $turnsFound = $nativeAnchor.Count
+            if ($turnsFound -gt 0) { $anchor = [int]$nativeAnchor[-1] }
         }
         else {
             for ($i = 0; $i -lt $turns.Count; $i++) {
@@ -2599,10 +2666,10 @@ function Invoke-TrackingTick {
             }
             elseif ($state -eq 'sending' -or $state -eq 'planned') {
                 $baseline = [int](Get-TrackedPath $record 'anchor.baselineTurnCount')
+                $baselineLastHash = [string](Get-TrackedPath $record 'anchor.baselineLastTurnHash')
                 $bodyComparable = ConvertTo-TrackingComparableText -Text (([System.IO.File]::ReadAllText([string](Get-RelayField $record 'promptFile'))))
-                for ($i = [Math]::Max(0, $baseline); $i -lt $turns.Count; $i++) {
-                    if ((ConvertTo-TrackingComparableText -Text ([string]$turns[$i])) -ceq $bodyComparable) { $ours += $i }
-                }
+                $ours = @(Select-TrackingNativeAnchor -Turns $turns -BaselineTurnCount $baseline `
+                        -BaselineLastTurnHash $baselineLastHash -BodyComparable $bodyComparable)
             }
         }
         else {

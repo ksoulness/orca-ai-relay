@@ -58,6 +58,16 @@ decided on structure instead of on a line:
   turn that appears beyond that count whose text is this question. An identical
   question that was already in the conversation sits at or below the baseline and
   can never be picked, so a recurring wording is not a hazard.
+- **and it survives a sliding window.** One measured page kept only its newest
+  three turns in the DOM by the time the question came back, so a count of eight
+  was no longer a position and a live request was closed as an uncertain
+  dispatch while its card sat on the page. The baseline therefore also records
+  the **hash of the turn that was newest at the time**. When a read reports no
+  more turns than that count, the newest rendered turn still counts if it is this
+  question *and* it is not the hashed one — so the identical older question is
+  refused, never guessed, and a page that dropped enough old turns no longer
+  hides a question that really is there. Without that hash the fallback is not
+  available and the request keeps waiting or closes unproven, exactly as before.
 - **nothing is appended.** The prompt file is the question, byte for byte — there
   is no marker to strip and none is created.
 - **the card must be ours and complete.** Exactly one summary card may belong to
@@ -507,7 +517,7 @@ Either way the record says `verifiable: false`.
 
 | situation | behaviour |
 | --- | --- |
-| the composer still holds text after submit | `RLY200`: send unconfirmed, no resend, state stays `sending` |
+| the composer still holds text after a short poll of reads | `RLY200`: send unconfirmed, no resend, state stays `sending` |
 | the marker turn never appears after submit | `RLY431`: `uncertain_dispatch`, no resend, no automation |
 | the page reports quota, disabled or ambiguous send | `RLY429`: `send_rejected`, no resend, no fallback destination |
 | the same conversation already has a live request | `RLY421`: refused, the outstanding request is named |
@@ -644,6 +654,14 @@ The point of `send.attempts` beside `send.outcome` is that "confirmed quota, no
 blind retry" becomes something a reader can check rather than believe: one
 attempt, one verdict, and an answer file that was kept when the handback itself
 failed (`deliveryUncertain`, with its path printed, never re-sent automatically).
+
+An empty composer is that verdict's evidence, and on one measured page the box
+was cleared a beat after the key press landed. One read called it a refusal and
+closed a request whose question was already on the page. So the check is now a
+short poll of reads (`ComposerVerifyPolls`, four by default, 400 ms apart): the
+first empty read wins, and a page that really kept its text still ends as
+`unconfirmed_composer`. The poll only reads — it never fills or presses again, so
+`send.attempts` stays `1`.
 
 ## A page that answers with a limit card instead of an answer
 
