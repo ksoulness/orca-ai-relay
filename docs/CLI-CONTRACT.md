@@ -88,6 +88,12 @@ edited or removed** while validating them.
 | run history while trialling | `orca automations runs` | `--id <automation>` |
 | which events can start a bot automation | `orca automations trigger-options` | none |
 
+`-Mode preflight` needs no CLI verb of its own: it uses `tab list`, `tab show`
+and one `eval` with that destination's read expression, exactly as a tick reads
+the page. It issues no `fill`, `keypress`, `click`, `automations` or reply call,
+so the surface above is the whole surface, and the preflight cannot type, send,
+create or remove anything.
+
 What the help text settled, and what it did not:
 
 - `--trigger` accepts a five-field cron expression, so "every minute" is

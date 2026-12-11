@@ -92,6 +92,21 @@ changes unless a config says so:
   from the DOM's own `<ol start>`/`<li value>` and never twice, unordered lists
   left unnumbered. It is opt-in per destination, it never treats an ordinary
   unmarked answer as finished, and the marker stays the default everywhere else.
+- **a heartbeat for every scheduled run** — each tick records that it ran and
+  whether anything moved, so `-Mode status` can tell *the automation stopped
+  running* (`ticks_stopped`, `no_tick_since_created`) from *the page never
+  changed* (`no_progress`). Both are reports only: a stall never delivers,
+  closes, resends or removes anything, and the deadline still decides.
+- **the one send attempt's verdict, and the size of what came back** — the page's
+  own word for a refusal (`quota_exceeded`, `disabled`, `ambiguous`) or an
+  unconfirmed composer is recorded beside `attempts=1`, so "no blind retry" is
+  checkable rather than assumed; a handed-back reply reports its character count,
+  how many bubbles it was joined from, and the message it answered.
+- **an opt-in page adapter, and a read-only preflight** — a destination may name
+  a shipped page read instead of pasting one (`observe.adapter`, currently
+  `gemini-dom`), and `-Mode preflight` binds the tab, runs that read once and
+  reports counts, selector tiers and warnings without typing, sending or touching
+  the store.
 
 Two page shapes need one extra key each: `composer.selector` for a message box
 with no accessible role or name at all, and `send.selector` for a page that only
@@ -103,6 +118,9 @@ a config without one.
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Relay-Tracked.ps1 -ConfigPath .\relay.tracked.json -Mode start -Destination Dot -BodyFile .\message.txt
+
+# read-only: what that destination's page read actually returns, before any request
+pwsh -NoProfile -File .\scripts\Relay-Tracked.ps1 -ConfigPath .\relay.tracked.json -Mode preflight -Destination Dot
 ```
 
 Full contract, state machine, failure codes and the safe live trial procedure:
@@ -236,10 +254,12 @@ templates/relay.example.json            several destinations
 templates/relay.single-dot.example.json one destination, the original shape
 templates/relay.tracked.example.json    one destination, opt-in tracking
 templates/page-text.js      page-side helper: a block or <br> is a line, text whitespace is not
+templates/gemini-dom.read.js opt-in page read for a Gemini-style chat (tiered selectors)
 .github/workflows/tests.yml the offline suite plus audit, on every push and PR
 tests/Run-Tests.ps1         offline suite, synthetic fixtures, no live sends
 tests/Run-Tracked-Tests.ps1 offline suite for the tracked trial, same fixtures
 tests/page-text.test.js     the boundary rule above, against a stand-in DOM
+tests/gemini-dom.test.js    the adapter above, against a stand-in DOM
 tests/fixtures/             synthetic Orca JSON envelopes, configs and snapshots
 docs/HOWTO.md               setup, daily use, and adding or removing a destination
 docs/SAFETY.md              the invariants and every failure code

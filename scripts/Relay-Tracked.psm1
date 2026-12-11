@@ -299,6 +299,218 @@ function Set-TrackingState {
     Add-TrackingEvent -Record $Record -Code $State -Detail $Detail -Now $Now
 }
 
+function Get-TrackingTickSection {
+    <#
+      The per-request tick heartbeat, added on first use.
+
+      A record written by an earlier build has no `ticks` section, and a tick
+      must never refuse such a record as damaged: the heartbeat is observability,
+      not identity, so it is created in place the first time a run reads the
+      request.
+    #>
+    param([Parameter(Mandatory)]$Record)
+    $ticks = Get-RelayField $Record 'ticks'
+    if ($null -eq $ticks) {
+        $ticks = [pscustomobject]@{
+            count           = 0
+            lastAt          = ''
+            lastMovedAt     = ''
+            silentStreak    = 0
+            longestSilence  = 0
+            lastReason      = ''
+            stalledReported = $false
+        }
+        $Record | Add-Member -NotePropertyName 'ticks' -NotePropertyValue $ticks -Force
+    }
+    return $ticks
+}
+
+function Get-TrackingLiveFingerprint {
+    <#
+      Everything about a request that a tick can tell has changed, and none of
+      its text: the state, the bound page, the anchor, the candidate the page
+      currently reads, the collected answer, delivery and the automation.
+
+      This is what makes "the scheduled run finished without the tracked state
+      moving" a measurable fact instead of an impression: two fingerprints that
+      match mean that tick read the page and nothing about the request changed.
+    #>
+    param([Parameter(Mandatory)]$Record)
+    $parts = @(
+        [string](Get-RelayField $Record 'state'),
+        [string](Get-RelayField $Record 'pageId'),
+        [string](Get-TrackedPath $Record 'anchor.turnHash'),
+        [string](Get-TrackedPath $Record 'collect.candidateHash'),
+        [string](Get-TrackedPath $Record 'collect.reason'),
+        [string](Get-TrackedPath $Record 'send.status'),
+        [string](Get-TrackedPath $Record 'replies.answerHash'),
+        [string](Get-TrackedPath $Record 'delivery.confirmed'),
+        [string](Get-TrackedPath $Record 'delivery.uncertain'),
+        [string](Get-TrackedPath $Record 'automation.id'),
+        [string](Get-TrackedPath $Record 'automation.removalConfirmed')
+    )
+    return (Get-TrackingTextHash ($parts -join "`n"))
+}
+
+function Get-TrackingScheduleMinutes {
+    <#
+      The automation's cadence, in minutes, when the schedule states one plainly.
+      A cron expression this cannot read returns 0, and the caller then uses its
+      own floor instead of inventing a cadence.
+    #>
+    param($Config)
+    $schedule = [string](Get-RelayField $Config 'schedule')
+    if ($schedule -match '^\*/(\d{1,2})\s') { return [int]$Matches[1] }
+    if ($schedule -match '^\*\s+\*\s+\*\s+\*\s+\*$') { return 1 }
+    if ($schedule -match '^\d{1,2}\s+\*\s+\*\s+\*\s+\*$') { return 60 }
+    return 0
+}
+
+function ConvertTo-TrackingTime {
+    <#
+      One stored timestamp, as a time. The store is JSON, and ConvertFrom-Json
+      hands an ISO string back as a [datetime] on PowerShell 7, so a value read
+      from disk is already a time here; a value that is still text is parsed with
+      the invariant culture, which is the culture it was written with.
+    #>
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [datetime]) { return $Value }
+    $text = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    try { return [datetime]::Parse($text, [System.Globalization.CultureInfo]::InvariantCulture) }
+    catch { return $null }
+}
+
+function Test-TrackingStall {
+    <#
+      Whether a live request has stopped moving, and why.
+
+      Two different silences are reported as two different things, because they
+      need different fixes:
+
+        no_tick_since_created  no scheduled run has read this request since it
+                               was created, so the automation never started or
+                               never ran at all;
+        ticks_stopped          ticks were arriving and then stopped, so the
+                               automation was skipped, edited, disabled or
+                               removed, or the machine slept through its runs;
+        no_progress            ticks keep arriving and the page keeps reading the
+                               same thing - the tab may be closed, the page may
+                               show another conversation, or the answer may
+                               simply still be coming.
+
+      This is an observation only. It never delivers, never closes a request,
+      never removes an automation and never moves the deadline: a stalled tick is
+      exactly the situation in which guessing would be worst.
+    #>
+    param([Parameter(Mandatory)]$Record, $Config, [datetime]$Now = (Get-Date))
+    $result = [pscustomobject]@{
+        stalled             = $false
+        reason              = ''
+        report              = ''
+        tickCount           = 0
+        silentTicks         = 0
+        minutesSinceTick    = -1
+        scheduleMinutes     = 0
+        idleMinutes         = 0
+    }
+    if (-not (Test-TrackingLive -Record $Record)) {
+        $result.reason = 'not_live'
+        return $result
+    }
+
+    $scheduleMinutes = Get-TrackingScheduleMinutes -Config $Config
+    $idleMinutes = [int](Get-RelayField $Config 'stallMinutes')
+    if ($idleMinutes -le 0) { $idleMinutes = [Math]::Max(3, $scheduleMinutes * 2) }
+    $stallTicks = [int](Get-RelayField $Config 'stallTicks')
+    if ($stallTicks -le 0) { $stallTicks = 5 }
+
+    $ticks = Get-RelayField $Record 'ticks'
+    $count = [int](Get-RelayField $ticks 'count')
+    $silent = [int](Get-RelayField $ticks 'silentStreak')
+    $result.tickCount = $count
+    $result.silentTicks = $silent
+    $result.scheduleMinutes = $scheduleMinutes
+    $result.idleMinutes = $idleMinutes
+
+    $reference = ConvertTo-TrackingTime (Get-RelayField $ticks 'lastAt')
+    if ($null -eq $reference) { $reference = ConvertTo-TrackingTime (Get-RelayField $Record 'createdAt') }
+    if ($null -ne $reference) {
+        $result.minutesSinceTick = [int][Math]::Floor(($Now - $reference).TotalMinutes)
+    }
+    $minutes = $result.minutesSinceTick
+    $cadence = if ($scheduleMinutes -gt 0) { "schedule every ${scheduleMinutes}m" } else { 'schedule cadence unknown' }
+
+    if ($count -eq 0 -and $minutes -ge $idleMinutes) {
+        $result.stalled = $true
+        $result.reason = 'no_tick_since_created'
+        $result.report = ("no scheduled tick has read this request since it was created {0}m ago ({1}); check that its temporary automation exists, is enabled, and that its precheck exits 0" -f $minutes, $cadence)
+    }
+    elseif ($count -gt 0 -and $minutes -ge $idleMinutes) {
+        $result.stalled = $true
+        $result.reason = 'ticks_stopped'
+        $result.report = ("the last scheduled tick was {0}m ago ({1}), so the automation is not running; check that it is still listed and that its precheck exits 0" -f $minutes, $cadence)
+    }
+    elseif ($silent -ge $stallTicks) {
+        $result.stalled = $true
+        $result.reason = 'no_progress'
+        $result.report = ("{0} consecutive ticks read the same page and the request did not move; the tab may be closed or another conversation, or the answer may still be coming" -f $silent)
+    }
+    return $result
+}
+
+function Complete-TrackingTick {
+    <#
+      One heartbeat for one request, written on every exit path of a tick: proof
+      that a scheduled run reached this record, and whether the record moved
+      while it did.
+
+      A silent streak that crosses the configured threshold is reported once per
+      episode, not on every tick: the event log stays readable, and a repeated
+      line would not make the situation any clearer. Movement resets the episode.
+    #>
+    param(
+        [Parameter(Mandatory)]$Record,
+        [AllowNull()][AllowEmptyString()][string]$Before = '',
+        [datetime]$Now = (Get-Date),
+        [AllowNull()]$Config,
+        [AllowNull()]$Result
+    )
+    $ticks = Get-TrackingTickSection -Record $Record
+    $moved = (-not [string]::IsNullOrWhiteSpace($Before)) -and ((Get-TrackingLiveFingerprint -Record $Record) -ne $Before)
+
+    Set-TrackedPath -Record $ticks -Path 'count' -Value ([int](Get-RelayField $ticks 'count') + 1)
+    Set-TrackedPath -Record $ticks -Path 'lastAt' -Value $Now.ToString('o')
+    if ($moved) {
+        Set-TrackedPath -Record $ticks -Path 'lastMovedAt' -Value $Now.ToString('o')
+        Set-TrackedPath -Record $ticks -Path 'silentStreak' -Value 0
+        Set-TrackedPath -Record $ticks -Path 'stalledReported' -Value $false
+    }
+    else {
+        $silent = [int](Get-RelayField $ticks 'silentStreak') + 1
+        Set-TrackedPath -Record $ticks -Path 'silentStreak' -Value $silent
+        if ($silent -gt [int](Get-RelayField $ticks 'longestSilence')) {
+            Set-TrackedPath -Record $ticks -Path 'longestSilence' -Value $silent
+        }
+    }
+    $reason = [string](Get-TrackedPath $Record 'collect.reason')
+    if (-not [string]::IsNullOrWhiteSpace($reason)) {
+        Set-TrackedPath -Record $ticks -Path 'lastReason' -Value $reason
+    }
+
+    $stall = Test-TrackingStall -Record $Record -Config $Config -Now $Now
+    if ($stall.stalled -and -not [bool](Get-RelayField $ticks 'stalledReported')) {
+        Set-TrackedPath -Record $ticks -Path 'stalledReported' -Value $true
+        Add-TrackingEvent -Record $Record -Code 'tick_stalled' -Detail $stall.report -Now $Now
+        if ($null -ne $Result -and $Result -is [System.Collections.IDictionary] -and $Result.Contains('note')) {
+            $note = [string]$Result['note']
+            $Result['note'] = if ([string]::IsNullOrWhiteSpace($note)) { $stall.report } else { "$note; $stall.report" }
+        }
+    }
+    return $stall
+}
+
 function Get-TrackingConversationFingerprint {
     <#
       The idea of "which conversation this request belongs to", stored as a hash.
@@ -632,6 +844,12 @@ function New-TrackingRecord {
             verifiedEmpty = $false
             status       = ''
             detail       = ''
+            # The single attempt's own verdict, so `-Mode status` can say what
+            # happened without reading the event log: accepted, the page's own
+            # refusal word, an unconfirmed composer, or a turn that could not be
+            # told apart. `attempts` stays 1 forever on the failure paths,
+            # because this trial never resends.
+            outcome      = ''
         }
         collect                 = [pscustomobject]@{
             candidateHash = ''
@@ -670,9 +888,58 @@ function New-TrackingRecord {
             removalAttempts   = 0
             removalConfirmed  = $false
         }
+        # Proof that scheduled runs are actually arriving, and whether anything
+        # moved when they did. Observability only: nothing here decides state.
+        ticks                   = [pscustomobject]@{
+            count           = 0
+            lastAt          = ''
+            lastMovedAt     = ''
+            silentStreak    = 0
+            longestSilence  = 0
+            lastReason      = ''
+            stalledReported = $false
+        }
         deadlineAt              = $deadline.ToString('o')
         lateGraceUntil          = $deadline.AddMilliseconds($LateGraceMs).ToString('o')
         events                  = @()
+    }
+}
+
+function Get-TrackingAdapterNames {
+    <# The adapters this repository ships. A name that is not here is refused. #>
+    return @('gemini-dom')
+}
+
+function Get-TrackingAdapter {
+    <#
+      A shipped, opt-in page adapter: the exact read expression for one known
+      page shape, kept in its own file so it can be reviewed, tested against a
+      stand-in DOM, and diffed when a page changes.
+
+      An adapter supplies only what an operator would otherwise paste by hand: a
+      read expression and, optionally, the conversation key regex. It never
+      names a tab, a composer, a route, a cookie or a credential, and it does not
+      widen anything: a destination that names one still has to configure its own
+      `urlPrefix` and composer like any other.
+    #>
+    param([Parameter(Mandatory)][string]$Name)
+    $shipped = @(Get-TrackingAdapterNames)
+    if ($shipped -notcontains $Name) {
+        throw (New-RelayFailure 'RLY403' ("observe.adapter '{0}' is not one of the shipped adapters ({1}); an unknown adapter is refused rather than guessed" -f $Name, ($shipped -join ', ')))
+    }
+    $templateDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'templates'
+    $path = Join-Path $templateDir ("{0}.read.js" -f $Name)
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw (New-RelayFailure 'RLY403' ("the shipped adapter '{0}' has no read expression at its documented place; reinstall this repository instead of hand-writing one" -f $Name))
+    }
+    return [pscustomobject]@{
+        name              = $Name
+        readExpression    = [System.IO.File]::ReadAllText($path)
+        expressionPath    = $path
+        # A conversation key the page's own URL already carries, so a reopened tab
+        # re-binds by comparison. Only a hash of it is ever stored.
+        conversationRegex = '/app/([0-9A-Za-z_-]{8,})'
+        conversationGroup = 1
     }
 }
 
@@ -721,7 +988,8 @@ function Get-TrackingConfig {
         throw (New-RelayFailure 'RLY400' 'this config has no tracking block, so it is a raw relay config; the tracked trial is opt-in and needs a tracking block, and the raw one-shot refuses one that has it')
     }
     Assert-RelayAllowedKeys -Object $tracking -Allowed @('storePath', 'bot', 'schedule', 'deadlineMs', 'lateGraceMs',
-        'settleTicks', 'markerPrefix', 'instruction', 'tickCommand', 'runsIn', 'resultsTo') -Where 'tracking'
+        'settleTicks', 'markerPrefix', 'instruction', 'tickCommand', 'runsIn', 'resultsTo',
+        'stallTicks', 'stallMinutes') -Where 'tracking'
 
     $base = Get-RelayConfig -Path $Path -ExtraTopLevelKeys @('tracking') -ExtraTargetKeys @('observe')
 
@@ -773,11 +1041,30 @@ function Get-TrackingConfig {
         if ($null -eq $observe) {
             throw (New-RelayFailure 'RLY402' "destination '$name' has no observe block; the tracked trial needs observe.readExpression for that page, and a destination without one is refused rather than guessed")
         }
-        Assert-RelayAllowedKeys -Object $observe -Allowed @('readExpression', 'conversationRegex', 'conversationGroup', 'completion', 'summary') -Where "observe of '$name'"
+        Assert-RelayAllowedKeys -Object $observe -Allowed @('readExpression', 'adapter', 'conversationRegex', 'conversationGroup', 'completion', 'summary') -Where "observe of '$name'"
         $readExpression = [string](Get-RelayField $observe 'readExpression')
-        if ([string]::IsNullOrWhiteSpace($readExpression)) {
-            throw (New-RelayFailure 'RLY402' "destination '$name' observe.readExpression is required: a page-context expression that returns that conversation's turns and answers")
+        $adapterName = [string](Get-RelayField $observe 'adapter')
+        if (-not [string]::IsNullOrWhiteSpace($adapterName) -and -not [string]::IsNullOrWhiteSpace($readExpression)) {
+            throw (New-RelayFailure 'RLY403' "destination '$name' sets both observe.readExpression and observe.adapter; they are the same setting, so the file is refused rather than one of them silently winning")
         }
+        $adapter = $null
+        $conversationRegex = [string](Get-RelayField $observe 'conversationRegex')
+        $conversationGroupRaw = Get-RelayField $observe 'conversationGroup'
+        if (-not [string]::IsNullOrWhiteSpace($adapterName)) {
+            # Opt-in, per destination, and only for a page shape this repository
+            # ships. The operator still names the tab and the composer; the
+            # adapter only replaces the read expression they would otherwise
+            # paste themselves.
+            $adapter = Get-TrackingAdapter -Name $adapterName
+            $readExpression = $adapter.readExpression
+            if ([string]::IsNullOrWhiteSpace($conversationRegex)) { $conversationRegex = $adapter.conversationRegex }
+        }
+        if ([string]::IsNullOrWhiteSpace($readExpression)) {
+            throw (New-RelayFailure 'RLY402' "destination '$name' observe.readExpression (or observe.adapter) is required: a page-context expression that returns that conversation's turns and answers")
+        }
+        $conversationGroup = 0
+        if ($null -ne $conversationGroupRaw) { $conversationGroup = [int]$conversationGroupRaw }
+        elseif ($null -ne $adapter) { $conversationGroup = [int]$adapter.conversationGroup }
 
         # How completion is decided for this destination. `marker` is the default
         # and the only mode the rest of this document assumes: the question
@@ -811,8 +1098,9 @@ function Get-TrackingConfig {
 
         $target | Add-Member -NotePropertyName 'observe' -NotePropertyValue ([pscustomobject]@{
                 readExpression    = $readExpression
-                conversationRegex = [string](Get-RelayField $observe 'conversationRegex')
-                conversationGroup = [int](Get-RelayField $observe 'conversationGroup')
+                adapter           = $adapterName
+                conversationRegex = $conversationRegex
+                conversationGroup = $conversationGroup
                 completion        = $completionMode
                 expectedLists     = @($expectedLists)
             })
@@ -833,6 +1121,10 @@ function Get-TrackingConfig {
         tickCommand = [string](Get-RelayField $tracking 'tickCommand')
         runsIn      = $runsIn
         resultsTo   = $resultsTo
+        # When a silent request is reported as stalled. Both are observations
+        # only: see Test-TrackingStall.
+        stallTicks  = $(if ($null -eq (Get-RelayField $tracking 'stallTicks')) { 5 } else { [int](Get-RelayField $tracking 'stallTicks') })
+        stallMinutes = $(if ($null -eq (Get-RelayField $tracking 'stallMinutes')) { 0 } else { [int](Get-RelayField $tracking 'stallMinutes') })
         raw         = $base
     }
 }
@@ -1573,6 +1865,7 @@ function Start-TrackedRequest {
     $remaining = [string](Get-RelayField (ConvertFrom-RelayEnvelope -Json $verifyRaw -What 'orca get value') 'value')
     if (-not [string]::IsNullOrWhiteSpace($remaining)) {
         Set-TrackedPath -Record $record -Path 'send.detail' -Value 'composer still held text after submit'
+        Set-TrackedPath -Record $record -Path 'send.outcome' -Value 'unconfirmed_composer'
         Add-TrackingEvent -Record $record -Code 'send_unconfirmed' -Detail 'composer still holds text' -Now $Now
         Save-TrackingStore -Path $storePathResolved -Store $store
         throw (New-RelayFailure 'RLY200' 'the composer still holds text after submit, so the send is unconfirmed; nothing was resent and nothing will be, and the request is reported as uncertain')
@@ -1626,24 +1919,28 @@ function Start-TrackedRequest {
     Set-TrackedPath -Record $record -Path 'send.detail' -Value $model.sendDetail
 
     if ($model.sendStatus -in @('quota_exceeded', 'disabled', 'ambiguous')) {
+        Set-TrackedPath -Record $record -Path 'send.outcome' -Value $model.sendStatus
         Set-TrackingState -Record $record -State 'send_rejected' -Detail ("page reported send status '{0}'" -f $model.sendStatus) -Now $Now
         Save-TrackingStore -Path $storePathResolved -Store $store
         throw (New-RelayFailure 'RLY429' ("the page reported send status '{0}'{1}; nothing was resent and no fallback destination was tried" -f $model.sendStatus, $(if ($model.sendDetail) { ": $($model.sendDetail)" } else { '' })))
     }
     if ($turnsFound -eq 0) {
         $notFoundDetail = if ($isNativeSummary) { 'no newly appeared turn carries this question after submit' } else { 'marker turn not found after submit' }
+        Set-TrackedPath -Record $record -Path 'send.outcome' -Value 'turn_not_found'
         Set-TrackingState -Record $record -State 'uncertain_dispatch' -Detail $notFoundDetail -Now $Now
         Save-TrackingStore -Path $storePathResolved -Store $store
         throw (New-RelayFailure 'RLY431' 'the sent turn could not be found in the conversation after submit, so the dispatch is uncertain; nothing was resent and no automation is needed yet')
     }
     if ($turnsFound -gt 1) {
         $ambiguousDetail = if ($isNativeSummary) { 'several newly appeared turns carry this exact question' } else { 'marker appears in more than one user turn' }
+        Set-TrackedPath -Record $record -Path 'send.outcome' -Value 'turn_ambiguous'
         Set-TrackingState -Record $record -State 'failed' -Detail $ambiguousDetail -Now $Now
         Save-TrackingStore -Path $storePathResolved -Store $store
         throw (New-RelayFailure 'RLY428' 'the marker appears in more than one user turn, so this request cannot be told apart from another; nothing was resent')
     }
 
     $sentDetail = if ($isNativeSummary) { 'newly appeared question turn confirmed against the baseline' } else { 'marker turn confirmed' }
+    Set-TrackedPath -Record $record -Path 'send.outcome' -Value 'accepted'
     Set-TrackingState -Record $record -State 'sent' -Detail $sentDetail -Now $Now
     Set-TrackedPath -Record $record -Path 'anchor.turnIndex' -Value $anchor
     Set-TrackedPath -Record $record -Path 'anchor.turnHash' -Value (Get-TrackingTextHash ([string]$model.turns[$anchor]))
@@ -1713,6 +2010,12 @@ function Invoke-TrackingTick {
         }
         $actions = New-Object System.Collections.Generic.List[string]
         $state = [string](Get-RelayField $record 'state')
+        # Proof of life first: a scheduled run that reaches this record writes a
+        # heartbeat whatever it finds, so "the automation never ran" and "the
+        # automation ran and the page said the same thing again" stay
+        # distinguishable in -Mode status instead of looking identical.
+        $before = Get-TrackingLiveFingerprint -Record $record
+        $saved = $true
         # A late recovery read is a deliberate, manual act: it is the only way
         # an answer that arrived after the record was closed can still be handed
         # back. It is counted and logged so the record shows it was manual.
@@ -1755,6 +2058,7 @@ function Invoke-TrackingTick {
                     default { "$state; terminal, nothing to do" }
                 }
             }
+            [void](Complete-TrackingTick -Record $record -Before $before -Now $Now -Config $Config -Result $result)
             $result.actions = @($actions.ToArray())
             $results.Add([pscustomobject]$result)
             continue
@@ -1767,6 +2071,7 @@ function Invoke-TrackingTick {
         }
         catch {
             $result.note = 'the destination is no longer configured; the request is kept untouched'
+            [void](Complete-TrackingTick -Record $record -Before $before -Now $Now -Config $Config -Result $result)
             $result.actions = @($actions.ToArray())
             $results.Add([pscustomobject]$result)
             continue
@@ -1786,6 +2091,7 @@ function Invoke-TrackingTick {
                 $saved = $true
             }
             else { throw }
+            [void](Complete-TrackingTick -Record $record -Before $before -Now $Now -Config $Config -Result $result)
             $result.actions = @($actions.ToArray())
             $results.Add([pscustomobject]$result)
             continue
@@ -1811,12 +2117,14 @@ function Invoke-TrackingTick {
         if ($model.sendStatus -in @('quota_exceeded', 'disabled', 'ambiguous')) {
             Set-TrackedPath -Record $record -Path 'send.status' -Value $model.sendStatus
             Set-TrackedPath -Record $record -Path 'send.detail' -Value $model.sendDetail
+            Set-TrackedPath -Record $record -Path 'send.outcome' -Value $model.sendStatus
             Set-TrackingState -Record $record -State 'send_rejected' -Detail ("page reported send status '{0}'" -f $model.sendStatus) -Now $Now
             $result.state = 'send_rejected'
             $result.changed = $true
-            $result.note = ("the page reported send status '{0}'; no resend and no fallback" -f $model.sendStatus)
+            $result.note = ("the page reported send status '{0}'; no resend and no fallback, and the record keeps that word beside exactly one attempt" -f $model.sendStatus)
             $actions.Add('remove-automation')
             $saved = $true
+            [void](Complete-TrackingTick -Record $record -Before $before -Now $Now -Config $Config -Result $result)
             $result.actions = @($actions.ToArray())
             $results.Add([pscustomobject]$result)
             continue
@@ -1875,6 +2183,7 @@ function Invoke-TrackingTick {
             $result.changed = $true
             $actions.Add('remove-automation')
             $saved = $true
+            [void](Complete-TrackingTick -Record $record -Before $before -Now $Now -Config $Config -Result $result)
             $result.actions = @($actions.ToArray())
             $results.Add([pscustomobject]$result)
             continue
@@ -1886,6 +2195,7 @@ function Invoke-TrackingTick {
             $result.note = 'the marker appears in more than one user turn, so this answer cannot be attributed safely; nothing was delivered'
             $actions.Add('remove-automation')
             $saved = $true
+            [void](Complete-TrackingTick -Record $record -Before $before -Now $Now -Config $Config -Result $result)
             $result.actions = @($actions.ToArray())
             $results.Add([pscustomobject]$result)
             continue
@@ -1898,6 +2208,7 @@ function Invoke-TrackingTick {
             $result.note = 'someone wrote in this conversation after this request, so the pending answer is no longer certainly ours; nothing was delivered'
             $actions.Add('remove-automation')
             $saved = $true
+            [void](Complete-TrackingTick -Record $record -Before $before -Now $Now -Config $Config -Result $result)
             $result.actions = @($actions.ToArray())
             $results.Add([pscustomobject]$result)
             continue
@@ -2053,6 +2364,7 @@ function Invoke-TrackingTick {
             }
         }
 
+        [void](Complete-TrackingTick -Record $record -Before $before -Now $Now -Config $Config -Result $result)
         $result.actions = @($actions.ToArray())
         $results.Add([pscustomobject]$result)
     }
@@ -2137,6 +2449,102 @@ function Set-TrackedRequestAbandoned {
     finally { Exit-TrackingStoreLock -Lock $storeLock }
 }
 
+function Test-TrackingAdapterPreflight {
+    <#
+      Read-only preflight for one destination's page read: bind the tab, run the
+      destination's own read expression once, and report what the page actually
+      gives back.
+
+      Nothing is typed, nothing is sent, no automation is created, removed or
+      edited, and the local store is not written at all - this runs before a
+      request exists. That is what makes it safe to run against a signed-in page
+      whose conversation must not gain a question from a worker: the preflight
+      reads the conversation that is already there.
+
+      What it cannot prove, and does not claim: that a send is accepted, that a
+      marker turn appears, or that an answer completes. Those need one live
+      request, which is the operator's decision, not this mode's.
+    #>
+    param(
+        [Parameter(Mandatory)]$Config,
+        [string]$Destination,
+        [Parameter(Mandatory)][scriptblock]$Orca
+    )
+    $target = Resolve-RelayTarget -Config $Config -Destination $Destination
+    $name = [string](Get-RelayField $target 'name')
+    $observe = Get-RelayField $target 'observe'
+    $binding = Resolve-TrackingTab -Config $Config -Target $target -Orca $Orca
+
+    $readExpression = [string](Get-RelayField $observe 'readExpression')
+    $raw = Invoke-RelayOrca -Orca $Orca -Argv @('eval', '--page', $binding.pageId, '--expression', $readExpression, '--json')
+    $result = ConvertFrom-RelayEnvelope -Json $raw -What 'orca eval'
+    $value = Get-RelayField $result 'result'
+    $model = ConvertTo-TrackingPageModel -Value $value -What 'orca eval'
+
+    # Adapter diagnostics are optional and additive: a hand-written expression
+    # simply has none, and nothing here depends on their shape.
+    $diagnostics = $null
+    try {
+        $doc = if ($value -is [string]) { $value | ConvertFrom-Json -Depth 16 } else { $value }
+        $diagnostics = Get-RelayField $doc 'diagnostics'
+    }
+    catch { $diagnostics = $null }
+
+    $turns = @($model.turns)
+    $answers = @($model.answers)
+    $known = @(@($model.answerTurns) | Where-Object { $null -ne $_ })
+    $completionMode = [string](Get-RelayField $observe 'completion')
+    if ([string]::IsNullOrWhiteSpace($completionMode)) { $completionMode = 'marker' }
+    $degraded = @(Get-RelayField $diagnostics 'degraded' | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+
+    $warnings = New-Object System.Collections.Generic.List[string]
+    if ($turns.Count -eq 0) {
+        $warnings.Add('the page returned no user turns, so this destination''s read does not match it yet; nothing was typed by this preflight, so nothing was sent')
+    }
+    if ($answers.Count -eq 0) {
+        $warnings.Add('the page returned no assistant messages, so completion cannot be observed on it yet')
+    }
+    if (-not $model.hasSignal) {
+        $warnings.Add('the page exposes no completion signal, so completion falls back to settleTicks quiescence, which is weaker against a streaming pause')
+    }
+    if ($degraded.Count -gt 0) {
+        $warnings.Add(('tier 2/3 selectors matched ({0}), which is upstream DOM drift: update the adapter tiers before relying on them' -f ($degraded -join ', ')))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($model.sendDetail)) {
+        $warnings.Add(('the page reads: {0} - a diagnostic only, never treated as a quota verdict' -f $model.sendDetail))
+    }
+    if ($answers.Count -gt 0 -and $known.Count -lt $answers.Count) {
+        $warnings.Add(('{0} of {1} answers were not paired to a user turn, so a multi-bubble reply cannot be joined back on this page yet' -f ($answers.Count - $known.Count), $answers.Count))
+    }
+
+    if ($turns.Count -eq 0 -and $answers.Count -eq 0) {
+        throw (New-RelayFailure 'RLY444' ("the preflight read destination '{0}' and found neither user turns nor assistant messages; the page does not match this destination's read, and nothing was typed" -f $name))
+    }
+
+    return [pscustomobject]@{
+        destination      = $name
+        adapter          = [string](Get-RelayField $observe 'adapter')
+        pageId           = $binding.pageId
+        conversation     = $binding.fingerprint
+        completionMode   = $completionMode
+        expectedLists    = @(Get-RelayField $observe 'expectedLists')
+        deadlineMs       = [int](Get-RelayField $Config 'deadlineMs')
+        turns            = $turns.Count
+        answers          = $answers.Count
+        pairedAnswers    = $known.Count
+        hasSignal        = [bool]$model.hasSignal
+        complete         = $model.complete
+        streaming        = $model.streaming
+        sendStatus       = $model.sendStatus
+        sendHint         = $model.sendDetail
+        slots            = Get-RelayField $diagnostics 'slots'
+        degraded         = @($degraded)
+        warnings         = @($warnings.ToArray())
+        readOnly         = $true
+        cannotProve      = 'that a send is accepted, that the question turn appears, or that an answer completes; each of those needs one live request'
+    }
+}
+
 function Get-TrackingStatus {
     param([Parameter(Mandatory)]$Config, [string]$RequestId, [string]$StorePath)
     $resolvedStore = if ([string]::IsNullOrWhiteSpace($StorePath)) { Get-TrackingStorePath -Config $Config } else { [System.IO.Path]::GetFullPath($StorePath) }
@@ -2149,21 +2557,57 @@ function Get-TrackingStatus {
     }
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($record in $records) {
+        $stall = Test-TrackingStall -Record $record -Config $Config
+        $ticks = Get-RelayField $record 'ticks'
+        $sendDetail = [string](Get-TrackedPath $record 'send.detail')
+        if ($sendDetail.Length -gt 160) { $sendDetail = $sendDetail.Substring(0, 160) }
         $out.Add([pscustomobject]@{
                 requestId   = [string](Get-RelayField $record 'id')
                 state       = [string](Get-RelayField $record 'state')
                 destination = [string](Get-RelayField $record 'destination')
                 origin      = [string](Get-TrackedPath $record 'origin.kind')
+                # Where the answer goes back to. Kept beside the state so a
+                # finished request can still say which message it answered after
+                # its automation - and its run history - are gone.
+                originMessageId = [string](Get-TrackedPath $record 'origin.messageId')
                 createdAt   = [string](Get-RelayField $record 'createdAt')
                 updatedAt   = [string](Get-RelayField $record 'updatedAt')
                 deadlineAt  = [string](Get-RelayField $record 'deadlineAt')
                 hasAnswer   = -not [string]::IsNullOrWhiteSpace([string](Get-TrackedPath $record 'replies.answerPath'))
+                answerPath  = [string](Get-TrackedPath $record 'replies.answerPath')
+                # How big the handed-back reply is, and how many assistant
+                # bubbles it was joined from: a long multi-bubble answer is a
+                # normal outcome here, so it is reported rather than assumed.
+                answerChars = [int](Get-TrackedPath $record 'replies.answerChars')
+                segments    = [int](Get-TrackedPath $record 'replies.segmentCount')
                 delivered   = [bool](Get-TrackedPath $record 'delivery.confirmed')
+                deliveryUncertain = [bool](Get-TrackedPath $record 'delivery.uncertain')
+                deliveryMethod = [string](Get-TrackedPath $record 'delivery.method')
                 automation  = [string](Get-TrackedPath $record 'automation.id')
                 automationRemoved = [bool](Get-TrackedPath $record 'automation.removalConfirmed')
                 reason      = [string](Get-TrackedPath $record 'collect.reason')
                 pageSignal  = [bool](Get-TrackedPath $record 'collect.hasSignal')
                 lateReads   = [int](Get-TrackedPath $record 'collect.lateReads')
+                # The single send attempt's own verdict. `sendAttempts` is the
+                # proof that nothing was retried: it only ever counts the one
+                # attempt this trial makes.
+                sendOutcome = [string](Get-TrackedPath $record 'send.outcome')
+                sendStatus  = [string](Get-TrackedPath $record 'send.status')
+                sendAttempts = [int](Get-TrackedPath $record 'send.attempts')
+                sendHint    = $sendDetail
+                # Scheduled-run observability: when a tick last arrived, and
+                # whether the record has stopped moving.
+                tickCount   = [int](Get-RelayField $ticks 'count')
+                lastTickAt  = [string](Get-RelayField $ticks 'lastAt')
+                movedAt     = [string](Get-RelayField $ticks 'lastMovedAt')
+                silentTicks = [int](Get-RelayField $ticks 'silentStreak')
+                minutesSinceTick = $stall.minutesSinceTick
+                stalled     = [bool]$stall.stalled
+                # The reason is reported only while a request is actually
+                # stalled; a finished request is simply not live, which is not a
+                # finding an operator needs to see.
+                stallReason = $(if ($stall.stalled) { [string]$stall.reason } else { '' })
+                stallReport = [string]$stall.report
                 storePath   = $resolvedStore
             })
     }
@@ -2190,10 +2634,11 @@ function Test-TrackingPrecheck {
 Export-ModuleMember -Function Set-TrackedPath, Get-TrackedPath, New-TrackingMarker, New-TrackedPrompt,
 Get-TrackingStorePath, Enter-TrackingStoreLock, Exit-TrackingStoreLock, Read-TrackingStore, Save-TrackingStore, Get-TrackingRequest, Find-TrackingOutstanding,
 Test-TrackingLive, Test-TrackingTerminal, Add-TrackingEvent, Set-TrackingState,
+Get-TrackingTickSection, Get-TrackingLiveFingerprint, Get-TrackingScheduleMinutes, ConvertTo-TrackingTime, Test-TrackingStall, Complete-TrackingTick,
 Get-TrackingConversationFingerprint, Join-TrackingBlocks, ConvertTo-TrackingMessageText, ConvertTo-TrackingPageModel, Read-TrackingPageModel,
 Get-TrackingMarkerReport, Remove-TrackingMarker, Get-TrackingTextHash, New-TrackingRecord,
-Get-TrackingConfig, Resolve-TrackingTab, Test-TrackingCompletion, Test-TrackingNativeSummary, ConvertTo-TrackingComparableText, New-TrackingDeliveryPlan,
+Get-TrackingConfig, Get-TrackingAdapterNames, Get-TrackingAdapter, Resolve-TrackingTab, Test-TrackingCompletion, Test-TrackingNativeSummary, ConvertTo-TrackingComparableText, New-TrackingDeliveryPlan,
 Format-TrackedCommandArg, Get-TrackingEntryCommand, Get-TrackingPrecheckCommand,
 Get-TrackingAutomationPlan, Read-TrackingAutomationId,
 Invoke-TrackingAutomationCreate, Remove-TrackingAutomation, Start-TrackedRequest, Invoke-TrackingTick,
-Set-TrackedRequestRebind, Set-TrackedRequestAbandoned, Get-TrackingStatus, Test-TrackingPrecheck
+Set-TrackedRequestRebind, Set-TrackedRequestAbandoned, Get-TrackingStatus, Test-TrackingPrecheck, Test-TrackingAdapterPreflight

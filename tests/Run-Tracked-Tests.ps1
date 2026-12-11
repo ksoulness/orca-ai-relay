@@ -290,13 +290,29 @@ $script:FixedMarker = '[[RELAY-000102030405060708090a0b0c0d0e0f]]'
 $script:TurnText = "Synthetic question.`n`nWhen you have finished answering, end your reply with this exact line on its own, unchanged, with nothing after it: $($script:FixedMarker)"
 
 function New-TrackedConfigPath {
-    param([string]$StorePath, [scriptblock]$Mutate)
-    $doc = Get-Fixture 'tracked-config.json'
+    param([string]$StorePath, [scriptblock]$Mutate, [string]$Fixture = 'tracked-config.json')
+    $doc = Get-Fixture $Fixture
     $doc.tracking | Add-Member -NotePropertyName 'storePath' -NotePropertyValue $StorePath -Force
     if ($Mutate) { & $Mutate $doc }
     $path = Join-Path ([System.IO.Path]::GetTempPath()) ("tracked-cfg-{0}.json" -f ([guid]::NewGuid().ToString('n')))
     [System.IO.File]::WriteAllText($path, ($doc | ConvertTo-Json -Depth 16), [System.Text.UTF8Encoding]::new($false))
     return $path
+}
+
+# A destination that opts into the shipped Gemini DOM adapter instead of pasting
+# its own read expression.
+function New-AdapterConfigPath {
+    param([string]$StorePath, [string]$Adapter = 'gemini-dom', [scriptblock]$ExtraMutation)
+    # Both values are bound to differently named locals first: inside the
+    # mutation below, `$Mutate` would resolve to New-TrackedConfigPath's own
+    # parameter - this very scriptblock - and the call would recurse.
+    $adapterName = $Adapter
+    $extra = $ExtraMutation
+    return (New-TrackedConfigPath -Fixture 'tracked-config-gemini.json' -StorePath $StorePath -Mutate {
+            param($doc)
+            $doc.targets.Gemini.observe | Add-Member -NotePropertyName 'adapter' -NotePropertyValue $adapterName -Force
+            if ($extra) { & $extra $doc }
+        })
 }
 
 # A destination that completes on the page's own summary instead of a marker:
@@ -1800,6 +1816,18 @@ Test-Case 'cli: plan needs a request id and says nothing was created' {
     Assert-Equal 2 $LASTEXITCODE (($output | ForEach-Object { [string]$_ }) -join ' ')
 }
 
+Test-Case 'cli: preflight is a real mode, and the config gate runs before any browser work' {
+    # A raw config carries no tracking block, so the preflight stops at the same
+    # gate every other mode does: exit 2, code RLY400, and no `orca` call at all.
+    # (If the mode were missing from the parameter set, pwsh would fail with a
+    # parameter-validation error and exit 1 instead.)
+    $entry = Join-Path $repoRoot 'scripts/Relay-Tracked.ps1'
+    $output = & pwsh -NoProfile -File $entry -ConfigPath (Join-Path $fixtureDir 'config-targets.json') -Mode preflight -Destination Dot 2>&1
+    $text = ($output | ForEach-Object { [string]$_ }) -join ' '
+    Assert-Equal 2 $LASTEXITCODE $text
+    Assert-Contains $text 'RLY400'
+}
+
 # ------------------------------------- native summary completion (opt-in) ----
 
 $script:NativeBody = 'Synthetic question.'
@@ -2059,6 +2087,267 @@ Test-Case 'native tick: numbering follows the markup and is never doubled or inv
         $delivered = [System.IO.File]::ReadAllText($record.replies.answerPath)
         Assert-Equal ("done`n`n" + $case.expect) $delivered $case.name
     }
+}
+
+# ------------------------------------------- tick heartbeat and stall ------
+
+Test-Case 'ticks: a scheduled run that changes nothing still leaves a heartbeat' {
+    # The reported problem: a scheduled run finishes, the tracked state does not
+    # move, and nothing anywhere says whether the run happened at all. The tick
+    # now writes proof of life before it decides anything.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText))
+    $script:Tracked.pageIndex = 0
+    $now = [datetime]'2031-01-01T00:01:00Z'
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now $now)[0]
+    Assert-Equal 'sent' $tick.state 'a silent tick never moves the state'
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 1 $record.ticks.count 'the run is recorded'
+    # The store is JSON, so a timestamp comes back as a time on PowerShell 7;
+    # compare the instants, not their formatting.
+    Assert-Equal $now.ToUniversalTime().ToString('o') ([datetime]$record.ticks.lastAt).ToUniversalTime().ToString('o') 'the heartbeat carries the run time'
+    Assert-Contains $record.ticks.lastReason 'no_marker_answer' 'the heartbeat keeps the read reason'
+}
+
+Test-Case 'ticks: repeated silent reads raise the streak, and progress resets it' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText))
+    $script:Tracked.pageIndex = 0
+    foreach ($minute in 1..3) {
+        [void](Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]("2031-01-01T00:0{0}:00Z" -f $minute)))
+    }
+    $silent = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 3 $silent.ticks.count 'three runs were recorded'
+    Assert-True ($silent.ticks.silentStreak -ge 2) ('the streak grew: ' + $silent.ticks.silentStreak)
+    # The same page, now carrying the answer: the record moves, and the streak goes.
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("answer`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $moved = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]'2031-01-01T00:04:00Z'))[0]
+    Assert-Equal 'answered' $moved.state
+    $after = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 0 $after.ticks.silentStreak 'progress resets the streak'
+    Assert-Equal 4 $after.ticks.count
+}
+
+Test-Case 'stall: no tick at all, ticks that stopped, and a page that stopped moving are told apart' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText))
+    $script:Tracked.pageIndex = 0
+
+    # 1. Nothing has ever read it: the automation never ran.
+    $verdict = Test-TrackingStall -Record (Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1') -Config $cfg -Now ([datetime]'2031-01-01T00:10:00Z')
+    Assert-True $verdict.stalled 'stalled'
+    Assert-Equal 'no_tick_since_created' $verdict.reason
+    Assert-Contains $verdict.report 'temporary automation' 'the report says what to check'
+    Assert-True ($verdict.minutesSinceTick -ge 9) ('minutes: ' + $verdict.minutesSinceTick)
+
+    # 2. Ticks arrived, then stopped.
+    [void](Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]'2031-01-01T00:01:00Z'))
+    $verdict = Test-TrackingStall -Record (Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1') -Config $cfg -Now ([datetime]'2031-01-01T00:10:00Z')
+    Assert-True $verdict.stalled 'stalled'
+    Assert-Equal 'ticks_stopped' $verdict.reason
+    Assert-Contains $verdict.report 'automation is not running'
+
+    # 3. Ticks keep arriving and the page keeps saying the same thing.
+    $now = [datetime]'2031-01-01T00:20:00Z'
+    [void](Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{
+            'ticks.lastAt'       = $now.ToString('o')
+            'ticks.silentStreak' = 5
+        })
+    $verdict = Test-TrackingStall -Record (Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1') -Config $cfg -Now $now.AddMinutes(1)
+    Assert-True $verdict.stalled 'stalled'
+    Assert-Equal 'no_progress' $verdict.reason
+    Assert-Contains $verdict.report '5 consecutive ticks'
+
+    # 4. A finished request is never called stalled: nothing waits on it.
+    [void](Set-TrackedRequestAbandoned -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Execute)
+    $verdict = Test-TrackingStall -Record (Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1') -Config $cfg -Now $now.AddDays(1)
+    Assert-False $verdict.stalled 'a terminal request is not stalled'
+    Assert-Equal 'not_live' $verdict.reason
+}
+
+Test-Case 'stall: the report is raised once per episode and changes nothing else' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir -Mutate {
+            param($doc)
+            $doc.tracking | Add-Member -NotePropertyName 'stallTicks' -NotePropertyValue 2 -Force
+        })
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText))
+    $script:Tracked.pageIndex = 0
+    $reports = @()
+    foreach ($minute in 1..5) {
+        $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Now ([datetime]("2031-01-01T00:0{0}:00Z" -f $minute)))[0]
+        if ($tick.note -match 'consecutive ticks read the same page') { $reports += $minute }
+    }
+    Assert-Equal 1 $reports.Count ('raised once, at minute: ' + ($reports -join ','))
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 'sent' $record.state 'a stall never closes or moves the request'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count 'nothing was delivered'
+    Assert-Equal 1 (@($record.events | Where-Object { $_.code -eq 'tick_stalled' }).Count) 'one event, not one per tick'
+    Assert-True ([bool]$record.ticks.stalledReported)
+}
+
+# ------------------------------------- send and handback observability -----
+
+Test-Case 'send: a page refusal is recorded with its own word and exactly one attempt' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText) -SendStatus 'quota_exceeded' -SendDetail 'limit reached')
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Assert-Fails { Start-TrackedRequest @trackArgs } 'RLY429')
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 'send_rejected' $record.state
+    Assert-Equal 'quota_exceeded' $record.send.outcome
+    Assert-Equal 1 $record.send.attempts 'nothing was resent'
+    Assert-Equal 1 (Get-TrackedCalls 'fill ').Count 'one fill, ever'
+    $status = @(Get-TrackingStatus -Config $cfg -StorePath $dir)[0]
+    Assert-Equal 'quota_exceeded' $status.sendOutcome
+    Assert-Equal 'quota_exceeded' $status.sendStatus
+    Assert-Equal 1 $status.sendAttempts
+    Assert-Contains $status.sendHint 'limit reached' 'the page''s own words survive'
+}
+
+Test-Case 'send: an unconfirmed composer is its own recorded outcome' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText)) -VerifyFixture 'verify-not-empty.json'
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Assert-Fails { Start-TrackedRequest @trackArgs } 'RLY200')
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 'unconfirmed_composer' $record.send.outcome
+    Assert-Equal 1 $record.send.attempts
+}
+
+Test-Case 'handback: a long multi-bubble reply, its size and its origin stay readable' {
+    # Two things the task requires to survive: where the answer goes (the origin
+    # message), and how much of it there is (one long reply, several bubbles).
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $items = @(1..2000 | ForEach-Object { "line $_ of a deliberately long synthetic answer" })
+    $first = ($items[0..799] -join "`n")
+    $second = ($items[800..1599] -join "`n")
+    $third = (($items[1600..1999] -join "`n") + "`n`n" + $script:FixedMarker)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @($first, $second, $third) -AnswerTurns @(0, 0, 0) -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'delivered' $tick.state
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    $delivered = [System.IO.File]::ReadAllText($record.replies.answerPath)
+    Assert-True ($delivered.Length -gt 40000) ('long reply: ' + $delivered.Length)
+    $expected = (($first + "`n`n" + $second + "`n`n" + ($items[1600..1999] -join "`n"))).Trim()
+    Assert-Equal $expected $delivered 'every bubble, in page order, marker stripped'
+    $status = @(Get-TrackingStatus -Config $cfg -StorePath $dir)[0]
+    Assert-Equal 3 $status.segments 'three bubbles were joined'
+    Assert-Equal $delivered.Length $status.answerChars
+    Assert-Equal 'orchestration reply' $status.deliveryMethod
+    Assert-Equal 'msg-synthetic-1' $status.originMessageId 'the origin message survives the handback'
+    $reply = (Get-TrackedCalls 'orchestration reply')[0]
+    Assert-Contains ($reply.argv -join ' ') 'msg-synthetic-1' 'the answer went back to its own requester'
+    Assert-Contains ($reply.argv -join ' ') '--body-file' 'a long reply travels by file, never inline'
+    Assert-Equal $record.replies.answerPath $reply.argv[[array]::IndexOf($reply.argv, '--body-file') + 1]
+}
+
+# ---------------------------------------------- the Gemini DOM adapter -----
+
+Test-Case 'config: an adapter supplies the read expression, and the ambiguous shapes are refused' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-AdapterConfigPath -StorePath $dir)
+    $target = @($cfg.targets | Where-Object { $_.name -eq 'Gemini' })[0]
+    Assert-Equal 'gemini-dom' $target.observe.adapter
+    Assert-Contains $target.observe.readExpression 'model-response' 'the shipped expression is the page read'
+    Assert-Equal '/app/([0-9A-Za-z_-]{8,})' $target.observe.conversationRegex 'the adapter supplies the conversation key'
+    Assert-Equal 1 $target.observe.conversationGroup
+    Assert-Equal 'marker' $target.observe.completion 'the adapter does not change how completion is decided'
+
+    # Both settings at once is refused, never merged.
+    $both = New-TrackedConfigPath -Fixture 'tracked-config-gemini.json' -StorePath $dir -Mutate {
+        param($doc)
+        $doc.targets.Gemini.observe | Add-Member -NotePropertyName 'readExpression' -NotePropertyValue '(() => ({ turns: [], answers: [] }))()' -Force
+    }
+    [void](Assert-Fails { Get-TrackingConfig -Path $both } 'RLY403')
+
+    # An adapter this repository does not ship is refused, not guessed.
+    $unknown = New-AdapterConfigPath -StorePath $dir -Adapter 'some-other-site'
+    [void](Assert-Fails { Get-TrackingConfig -Path $unknown } 'RLY403')
+}
+
+Test-Case 'preflight: reads the bound page, types nothing, and touches no store' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-AdapterConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -TabsFixture 'tabs-gemini.json' -Pages @((Get-FixtureText 'gemini-page-model.json'))
+    $result = Test-TrackingAdapterPreflight -Config $cfg -Destination 'Gemini' -Orca $fake
+    Assert-Equal 'Gemini' $result.destination
+    Assert-Equal 'gemini-dom' $result.adapter
+    Assert-Equal 2 $result.turns
+    Assert-Equal 2 $result.answers
+    Assert-Equal 2 $result.pairedAnswers
+    Assert-True $result.hasSignal 'the page reports a completion signal'
+    Assert-Equal $true $result.complete
+    Assert-True ($result.conversation.StartsWith('conv-')) 'a fingerprint, not a URL'
+    Assert-Equal 1 $result.warnings.Count ('one warning expected: ' + ($result.warnings -join ' | '))
+    Assert-Contains $result.warnings[0] 'gemini.turn.response_container' 'the degraded tier is reported'
+    Assert-Equal 0 (Get-TrackedCalls 'fill ').Count 'nothing was typed'
+    Assert-Equal 0 (Get-TrackedCalls 'keypress').Count 'nothing was submitted'
+    Assert-Equal 0 (Get-TrackedCalls 'click ').Count 'nothing was clicked'
+    Assert-Equal 0 (Get-TrackedCalls 'automations').Count 'no automation was touched'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count 'nothing was posted'
+    Assert-Contains ((Get-TrackedCalls 'eval ')[0].argv -join ' ') 'querySelectorAll' 'the adapter expression is what the page ran'
+    Assert-False (Test-Path -LiteralPath (Join-Path $dir 'state.json')) 'the store was never created'
+}
+
+Test-Case 'preflight: a page that matches nothing is a loud stop, not an empty report' {
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-AdapterConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -TabsFixture 'tabs-gemini.json' -Pages @('{"turns":[],"answers":[],"send":{"status":"ok","detail":""}}')
+    [void](Assert-Fails { Test-TrackingAdapterPreflight -Config $cfg -Destination 'Gemini' -Orca $fake } 'RLY444')
+}
+
+Test-Case 'adapter: the shipped expression is self-contained, public and intercepts nothing' {
+    $path = Join-Path $repoRoot 'templates/gemini-dom.read.js'
+    Assert-True (Test-Path -LiteralPath $path) 'the adapter ships'
+    $source = [System.IO.File]::ReadAllText($path)
+    Assert-Contains $source 'model-response' 'it reads the rendered conversation'
+    Assert-Contains $source 'JSON.stringify' 'it returns the page model as JSON'
+    foreach ($token in @('document.cookie', 'localStorage', 'sessionStorage', 'WebSocket', 'XMLHttpRequest', 'fetch(', 'navigator.clipboard')) {
+        Assert-False ($source.Contains($token)) ("the adapter must not reference $token")
+    }
+    Assert-False ($source -match '[A-Za-z]:\\\\Users\\\\') 'no local path'
+    Assert-False ($source -match 'https?://(?:127\.0\.0\.1|localhost)') 'no loopback address'
+    Assert-False ($source -match '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}') 'no address'
+}
+
+Test-Case 'adapter: its own behaviour test passes against a stand-in DOM' {
+    $adapter = Join-Path $repoRoot 'templates/gemini-dom.read.js'
+    $adapterTest = Join-Path $repoRoot 'tests/gemini-dom.test.js'
+    Assert-True (Test-Path -LiteralPath $adapter) 'the adapter is shipped'
+    Assert-True (Test-Path -LiteralPath $adapterTest) 'the adapter has its own test'
+    $node = Get-Command node -ErrorAction SilentlyContinue
+    if ($null -eq $node) {
+        Write-Host 'SKIP  adapter: node is not installed here, so the Gemini read was not exercised' -ForegroundColor Yellow
+        return
+    }
+    $output = & node $adapterTest 2>&1
+    $code = $LASTEXITCODE
+    Assert-Equal 0 $code ("node tests/gemini-dom.test.js failed: " + ($output -join ' '))
+    Assert-Contains ($output -join "`n") 'passed'
 }
 
 Write-Host ''

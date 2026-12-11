@@ -24,6 +24,9 @@ names rather than something the relay is free to choose.
 | 13 | The answer returns to whoever asked | `New-ReplyTarget`: the original orchestration message id, the waking thread, or the caller's own turn |
 | 14 | The answer is relayed verbatim | written to a file straight from the page text and sent with `--body-file` / `--text-file`; never re-typed, never summarised |
 | 15 | No credentials, no login, no profile changes | there is no login path; the relay only uses the session each tab already has |
+| 16 | Observability never acts | the tick heartbeat and its stall verdict only record and report: no stall path delivers, closes, resends or removes anything, and the deadline still decides |
+| 17 | A preflight types nothing | `-Mode preflight` binds the tab and runs one read expression; it issues no `fill`, `keypress`, `click`, `automations` or reply call, and it never touches the local store |
+| 18 | A shipped page read is public DOM knowledge | `templates/gemini-dom.read.js` names element names, `data-test-id` values, aria labels and a URL shape only; it reads no cookie, token, storage key, websocket or internal API |
 
 ## What the bot must never do
 
@@ -54,6 +57,10 @@ Stop and report transport status only when any of these is true:
 - the composer cannot be identified, or is ambiguous and `index` is unset;
 - the page asks for a sign-in, shows an error surface, or looks like a
   different product;
+- a destination names a page adapter this repository does not ship, or names both
+  an adapter and a `readExpression`;
+- the read-only preflight finds neither user turns nor assistant messages on the
+  bound page;
 - the reply destination cannot be determined, or `-Source orchestration` was
   used without `-MessageId`.
 
@@ -113,6 +120,7 @@ Codes used only by the opt-in tracked trial (`Relay-Tracked.ps1`):
 | `RLY400` | 2 | the config has no `tracking` block, so it is a raw config |
 | `RLY401` | 2 | a bad tracking setting: unknown key, unusable marker prefix, or an instruction without `{marker}` |
 | `RLY402` | 2 | a destination has no `observe.readExpression` |
+| `RLY403` | 2 | `observe.adapter` names an adapter this repository does not ship, or a destination sets both `observe.adapter` and `observe.readExpression` |
 | `RLY420` | 2 | the tab URL does not match `observe.conversationRegex`, or the capture group is unusable |
 | `RLY421` | 2 | this conversation already has a live tracked request; the outstanding one is named |
 | `RLY422` | 2 | no tracked request with that id, or a mode that needs one |
@@ -128,6 +136,7 @@ Codes used only by the opt-in tracked trial (`Relay-Tracked.ps1`):
 | `RLY441` | 2 | `observe.readExpression` did not return the expected object |
 | `RLY442` | 2 | the temporary automation was created but its id could not be read; remove it by hand |
 | `RLY443` | 2 | a value that has to go into a generated command line contains a double quote and cannot be embedded safely |
+| `RLY444` | 2 | the read-only preflight found neither user turns nor assistant messages: the page does not match that destination's read; nothing was typed |
 
 ## Data hygiene for anyone sharing this repo
 
@@ -138,6 +147,10 @@ Codes used only by the opt-in tracked trial (`Relay-Tracked.ps1`):
   generic composer names. A destination name may be a product keyword (`Dot`,
   `gpt`, `Muse网页`, `Hark`, `AGY`, `Claude`, `豆包`, `DeepSeek`) because those are
   what the config keys look like, but its values must stay generic.
+- A shipped page adapter (`templates/gemini-dom.read.js`) may name only public DOM
+  facts: element names, `data-test-id` values, aria labels and the shape of a
+  conversation URL. It may not carry a real page id, a conversation URL, an
+  account, a cookie, a token or a local path, and the suites assert that.
 - No real conversation URLs, page ids, worktree ids, bot names, tokens, logs,
   private configuration, or screenshots of a signed-in session.
 - `scripts/Audit-Staged.ps1` fails on credentials, absolute home paths,

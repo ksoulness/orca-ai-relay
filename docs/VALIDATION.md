@@ -465,6 +465,45 @@ read-only preflight against the real page before any send resolved the tab, the
 conversation and the card as `{6, 2}` items, and confirmed the prompt file was the
 question byte for byte with nothing appended and the page untouched.
 
+## Observability and the Gemini adapter (offline pass)
+
+Three small changes were made and verified offline; **no live request was sent
+for this pass**, no automation was created or removed, and no store outside a
+throwaway temp directory was read or written.
+
+What changed:
+
+1. every scheduled run writes a heartbeat (`ticks.count`, `lastAt`,
+   `lastMovedAt`, `silentStreak`, `longestSilence`, `lastReason`) before it
+   decides anything, and `-Mode status` turns those into one of three named stall
+   reasons or into no verdict at all;
+2. the single send attempt records its own verdict (`send.outcome`) beside its
+   attempt count, and `-Mode status` prints it with the page's truncated hint;
+3. a handback reports the reply's size (`replies.answerChars`), the number of
+   assistant bubbles it was joined from (`segmentCount`) and the message it
+   answered (`origin.messageId`);
+4. a destination may opt into a shipped page read with `observe.adapter`
+   (`gemini-dom`), and `-Mode preflight` runs any destination's read once and
+   reports what it returned, typing nothing.
+
+How it was verified, on this machine, PowerShell 7.7.1:
+
+| check | result |
+| --- | --- |
+| `pwsh -NoProfile -File tests/Run-Tracked-Tests.ps1` | 124 passed, 0 failed (was 111; the 13 new cases are the heartbeat, the three stall reasons, the once-per-episode report, the send verdicts, the 40k-character three-bubble handback, the adapter config shape, the preflight's read-only guarantees, its empty-page refusal, and the adapter's own hygiene checks) |
+| `pwsh -NoProfile -File tests/Run-Tests.ps1` | 58 passed, 0 failed (the raw path is untouched) |
+| `node tests/gemini-dom.test.js` | 17 passed, 0 failed (turns/answers pairing, reasoning exclusion, the completion signal's three states, off-screen line rebuilding, tier degradation, the send hint, and that the adapter reads no cookie, storage, websocket or internal API) |
+| `node tests/gemini-dom.test.js` equivalence case | the adapter's line-boundary rule returns exactly what `templates/page-text.js` returns on the same stand-in DOM, so the duplicated rule cannot drift unnoticed |
+| preflight guard | the fake-invoker preflight issues no `fill`, `keypress`, `click`, `automations` or reply call, and creates no `state.json` |
+| stall guard | a 5-tick silent run leaves the record `sent`, delivers nothing and logs exactly one `tick_stalled` event |
+
+What this pass did **not** do, and does not claim: it did not run the Gemini
+adapter against a live page with a new question. The selectors are tiered, they
+are exercised against a stand-in DOM, and `-Mode preflight` measures them on a
+real page read-only — but the `streaming`/`complete` pair and the user-turn
+selector stay unmeasured until an operator runs the preflight and then one short
+live question.
+
 ## Provenance
 
 The behaviour rules in this repository were written for this project. A local

@@ -176,3 +176,59 @@ page it names before sending anything else.
 Stop. A changed page, a sign-in wall or a new layout is a reason to re-read the
 tab and the snapshot and to update that destination deliberately, not to loosen
 the selection rules.
+
+## The tracked request is live and nothing is happening
+
+`-Mode status` answers this in one line per request, and the two answers it can
+give are not the same problem. Read `ticks` and `stalled` first:
+
+```powershell
+./scripts/Relay-Tracked.ps1 -ConfigPath ./relay.tracked.json -Mode status
+```
+
+`stalled=yes(ticks_stopped)` or `stalled=yes(no_tick_since_created)` — the
+scheduled runs are not arriving, so the request is not slow, it is unobserved.
+In order:
+
+1. `orca automations list` — is the request's automation still there and enabled?
+   Its name appears in `automation.id` in the same status line.
+2. `-Mode precheck -RequestId <request>` by hand — exit 0 means it would run;
+   exit 1 means the request is finished and the rule is deliberately inert.
+3. If the automation is gone, re-create the one it should have with
+   `-Mode plan -RequestId <request>` and use the printed `orca automations
+   create` line. Nothing is resent: the question is already on the page.
+
+`stalled=yes(no_progress)` — the runs arrive and the page reads the same thing.
+Check that the tab is still open, that its URL still matches the destination's
+`urlPrefix`, and that it still shows the same conversation (`RLY424` appears in
+the record's events when it does not). An answer that is genuinely still coming
+produces the same reading, so this is information, not a verdict: the deadline
+still decides, exactly as before.
+
+## A request ended `send_rejected`
+
+The page itself refused the send. `-Mode status` prints its own word —
+`quota_exceeded`, `disabled` or `ambiguous` — beside `attempts=1`, and that `1`
+is the whole point: the question was typed once, and this trial has no resend
+path to disable. Do not retype the question to "make sure": that would be a
+second question in the conversation, and the trial would treat it as somebody
+else's turn. Wait for the page's own limit to clear, then start a new request.
+The old one is terminal and keeps its record.
+
+## The preflight says the page does not match the destination
+
+`RLY444` means the read expression returned neither user turns nor assistant
+messages, so the destination's `observe` block does not describe that page (or
+the tab is on a different product). Nothing was typed, so nothing has to be
+undone. Compare the destination's `urlPrefix` with `orca tab show --page <id>`
+first, then look at the preflight's warning lines:
+
+- `tier 2/3 selectors matched (…)` — upstream DOM drift; update the tier-1
+  selector in `templates/gemini-dom.read.js` (or your own `readExpression`)
+  before trusting the read.
+- `the page exposes no completion signal` — completion will fall back to
+  `settleTicks` quiescence, which is weaker against a streaming pause. Prefer a
+  page signal if the page has one.
+- `the page reads: …` — a structural hint (a disabled send control under text, or
+  a visible error surface). It is never a quota verdict, and it never closes a
+  request by itself.

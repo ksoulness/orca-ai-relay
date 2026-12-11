@@ -26,6 +26,10 @@ so the wait can outlive the process that sent it.
   ./scripts/Relay-Tracked.ps1 -ConfigPath ./relay.json -Mode abandon -RequestId <id> -Execute
   ./scripts/Relay-Tracked.ps1 -ConfigPath ./relay.json -Mode rebind -RequestId <id> -Execute
 
+  # 6. Read-only preflight of one destination's page read: binds the tab, runs
+  #    the read expression once, types nothing, sends nothing, touches no store.
+  ./scripts/Relay-Tracked.ps1 -ConfigPath ./relay.json -Mode preflight -Destination Dot
+
 Nothing is typed, sent, created or removed without -Execute; -CreateAutomation
 additionally needs -Execute. Exit codes: 0 ok, 2 config/selection/state problem,
 3 unconfirmed send, 4 wait/relay problem, 1 unexpected. -Mode precheck exits 0
@@ -35,7 +39,7 @@ housekeeping done.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ConfigPath,
-    [Parameter(Mandatory)][ValidateSet('start', 'tick', 'status', 'plan', 'precheck', 'abandon', 'rebind')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('start', 'tick', 'status', 'plan', 'precheck', 'preflight', 'abandon', 'rebind')][string]$Mode,
     [string]$BodyFile,
     [string]$Body,
     [string]$Destination,
@@ -168,8 +172,54 @@ try {
                     Write-Output ("{0}  {1}  {2}  origin={3}  delivered={4}  automation={5}  reason={6}  lateReads={7}" -f `
                         $item.requestId, $item.state, $item.destination, $item.origin, $item.delivered,
                         $(if ($item.automation) { $item.automation } else { '-' }), $item.reason, $item.lateReads)
+                    # What the scheduled runs did, what the one send attempt said,
+                    # and what was handed back: three facts an operator otherwise
+                    # has to open state.json to find.
+                    $lastTick = if ([string]::IsNullOrWhiteSpace($item.lastTickAt)) { 'never' }
+                    elseif ($item.minutesSinceTick -le 0) { 'just now' }
+                    else { "$($item.minutesSinceTick)m ago" }
+                    Write-Output ("    ticks={0} lastTick={1} silent={2} stalled={3}  send={4}/{5} attempts={6}" -f `
+                        $item.tickCount, $lastTick, $item.silentTicks,
+                        $(if ($item.stalled) { "yes($($item.stallReason))" } else { 'no' }),
+                        $(if ($item.sendOutcome) { $item.sendOutcome } else { '-' }),
+                        $(if ($item.sendStatus) { $item.sendStatus } else { '-' }),
+                        $item.sendAttempts)
+                    if ($item.answerChars -gt 0) {
+                        Write-Output ("    answer={0} chars from {1} bubble(s) via {2}  (origin message: {3})" -f `
+                            $item.answerChars, $item.segments, $item.deliveryMethod,
+                            $(if ($item.originMessageId) { $item.originMessageId } else { '-' }))
+                    }
+                    if ($item.deliveryUncertain) {
+                        Write-Output ("    handback unconfirmed; the answer file is kept at {0} and is never re-sent automatically" -f $item.answerPath)
+                    }
+                    if ($item.sendHint) { Write-Output ("    page said: {0}" -f $item.sendHint) }
+                    if ($item.stalled) { Write-Output ("    stalled: {0}" -f $item.stallReport) }
                 }
                 if ($result.Count -gt 0) { Write-Output ("store: " + $result[0].storePath) }
+            }
+        }
+
+        'preflight' {
+            $result = Test-TrackingAdapterPreflight -Config $config -Destination $Destination -Orca $orcaInvoker
+            if ($Json) {
+                $result | ConvertTo-Json -Depth 8
+            }
+            else {
+                Write-Output ("destination:   {0}  (adapter: {1})" -f $result.destination, $(if ($result.adapter) { $result.adapter } else { 'none, hand-written readExpression' }))
+                Write-Output ("tab:           {0}" -f $result.pageId)
+                Write-Output ("conversation:  {0}  (a hash; the URL itself is never printed or stored)" -f $result.conversation)
+                Write-Output ("read:          turns={0} answers={1} pairedAnswers={2}  completion={3}  pageSignal={4}" -f `
+                    $result.turns, $result.answers, $result.pairedAnswers, $result.completionMode, $result.hasSignal)
+                Write-Output ("page now says: complete={0} streaming={1} send={2}" -f `
+                    $(if ($null -eq $result.complete) { 'unknown' } else { $result.complete }),
+                    $(if ($null -eq $result.streaming) { 'unknown' } else { $result.streaming }),
+                    $result.sendStatus)
+                if ($result.warnings.Count -gt 0) {
+                    foreach ($warning in $result.warnings) { Write-Output ("warning:       " + $warning) }
+                }
+                else { Write-Output 'warning:       none: the read matches this page' }
+                Write-Output 'nothing was typed, sent, created or removed, and the local store was not touched'
+                Write-Output ("preflight cannot prove {0}" -f $result.cannotProve)
             }
         }
 

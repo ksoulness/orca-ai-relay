@@ -314,9 +314,15 @@ file (`RLY115`) rather than quietly ignoring the block.
 | `resultsTo` | where a tick's own result goes: `none`, `chat` or `thread` | `none` |
 | `instruction` | the appended line; must contain `{marker}` | see above |
 | `tickCommand` | override for the tick the automation runs; may use `{id}`, `{config}`, `{script}` | the repository's own tick |
+| `stallMinutes` | how long a live request may go without a scheduled run before it is reported as stalled | twice the schedule's minute step, never less than 3 |
+| `stallTicks` | consecutive runs that move nothing before a request is reported as not progressing | 5 |
 
-Each destination needs its own `observe` block. `readExpression` runs in the
-page and must return (or JSON-encode) an object with:
+Each destination needs its own `observe` block, and that block names exactly one
+page read: either `readExpression`, which runs in the page, or `adapter`, which
+names a shipped one (the two are mutually exclusive, and see
+[the adapter section](#the-opt-in-gemini-dom-adapter-and-the-read-only-preflight)).
+
+What that read must return (or JSON-encode) is an object with:
 
 - `turns` — the user messages, oldest first;
 - `answers` — the assistant messages, oldest first;
@@ -468,6 +474,10 @@ in `-Mode status`. Wiring a real signal is a one-line change to
 ./scripts/Relay-Tracked.ps1 -ConfigPath ./relay.tracked.json -Mode plan -RequestId <request>
 ./scripts/Relay-Tracked.ps1 -ConfigPath ./relay.tracked.json -Mode abandon -RequestId <request> -Execute
 ./scripts/Relay-Tracked.ps1 -ConfigPath ./relay.tracked.json -Mode rebind -RequestId <request> -Execute
+
+# read-only preflight of one destination's page read: types nothing, sends
+# nothing, creates nothing, and never touches the local store
+./scripts/Relay-Tracked.ps1 -ConfigPath ./relay.tracked.json -Mode preflight -Destination Dot
 ```
 
 `-Source orchestration` hands the answer back with
@@ -499,6 +509,10 @@ Either way the record says `verifiable: false`.
 | an answer arrives after the deadline while the record is still open | delivered by whatever tick sees it, however late: a complete answer always wins |
 | an answer arrives after the record was closed as `timed_out` | one manual recovery read with `-Late`, counted and logged in the record |
 | the process dies mid-send | next tick proves the turn or closes as `uncertain_dispatch` |
+| scheduled runs stop arriving | `-Mode status` reports `ticks_stopped` with the minutes since the last run; nothing is resent and nothing is closed |
+| runs keep arriving and the page never changes | `-Mode status` reports `no_progress` with the streak; the deadline still decides, exactly as before |
+| a destination names an adapter this repository does not ship, or names both an adapter and a `readExpression` | `RLY403`: refused, never merged and never guessed |
+| the preflight finds neither user turns nor assistant messages | `RLY444`: the page does not match that destination's read; nothing was typed |
 | the store cannot be read | `RLY425`: refused; `state.json.bak` beside it is the last good copy |
 | the temporary automation cannot be removed | recorded, retried on the next tick, and the precheck makes it inert |
 | the page virtualises and an off-screen turn reads back empty | read `textContent` as the fallback, as above; with `innerText` alone a live request is closed as `manual_intervention` |
@@ -538,6 +552,157 @@ deadline at all. The manual read is recorded so the two are never confused —
 state detail says `(late recovery read, after the deadline)`, and `-Mode status`
 prints `lateReads=<n>`. A handback produced that way also says so in its own
 result note, so nobody can read it later as a scheduled delivery.
+
+## When the scheduled runs stop moving: heartbeat and stall verdict
+
+A tick that finds nothing new is by design quiet: it delivers nothing, removes
+nothing and posts nothing. The problem that quiet creates is that two very
+different situations then look identical from outside — a scheduler that is
+working perfectly on a slow answer, and a scheduler that is not running at all.
+Measured once in real use: a first live request sat `sent` for a while with no
+movement, and the reason was not the page but a precheck that exited non-zero, so
+every scheduled run was being skipped and nothing anywhere said so.
+
+So every exit path of a tick now writes a heartbeat before that run returns,
+whatever it found, and the report separates the two silences:
+
+| stored fact | what it means |
+| --- | --- |
+| `ticks.count` | how many scheduled runs have read this record |
+| `ticks.lastAt` | when the last one did |
+| `ticks.lastMovedAt` | when the record last changed at all |
+| `ticks.silentStreak` | consecutive runs that read the same page and moved nothing |
+| `ticks.longestSilence` | the longest such streak this request has had |
+| `ticks.lastReason` | the read reason the last run recorded |
+
+`-Mode status` turns those into a verdict with a reason, never into a guess:
+
+| reason | what it means, and what to check |
+| --- | --- |
+| `no_tick_since_created` | no scheduled run has ever read this request: the automation never started, or never ran |
+| `ticks_stopped` | runs were arriving and stopped: the automation was skipped, disabled, edited or removed, or the machine slept through its schedule |
+| `no_progress` | runs keep arriving and the page keeps saying the same thing: the tab may be closed, the page may show another conversation, or the answer is simply still coming |
+
+The thresholds are two optional keys: `stallMinutes` (default: twice the
+schedule's own minute step, never less than three minutes) and `stallTicks`
+(default `5`). Nothing here changes the state machine. A stall is an
+observation: it never delivers, never closes a request, never removes an
+automation and never moves the deadline, because a request that has stopped
+moving is exactly the case where guessing would be worst. It is also reported
+**once per episode** — the event log gets one `tick_stalled` event and the tick's
+own note carries the sentence until movement resumes — so a long silence does not
+bury the log or repeat a line every minute.
+
+A run that *throws* writes nothing, which is deliberate: its own failure is
+reported by the run that threw, and a schedule whose runs keep throwing then
+reads as `ticks_stopped` once the idle window passes. That is the honest reading
+— such runs are not landing — and it is the reading this report exists for.
+
+`-Mode status` prints the same facts in one line per request, next to the send
+verdict and the handback:
+
+```text
+req-…  sent  Dot  origin=orchestration  delivered=False  automation=…  reason=no_marker_answer  lateReads=0
+    ticks=9 lastTick=1m ago silent=8 stalled=no  send=accepted/ok attempts=1
+```
+
+## What the one send attempt said, and how much was handed back
+
+Two more things were true but unreadable: *why* a send failed, and *how big* the
+reply was. Both are now recorded and printed, without any page text becoming part
+of the repository's own vocabulary.
+
+| field | meaning |
+| --- | --- |
+| `send.outcome` | the single attempt's verdict: `accepted`, the page's own word (`quota_exceeded`, `disabled`, `ambiguous`), `unconfirmed_composer`, `turn_not_found`, `turn_ambiguous` |
+| `send.attempts` | always `1` on a failure path: the proof that nothing was retried |
+| `send.hint` | whatever the page's `send.detail` said, truncated to 160 characters, in `-Mode status` only |
+| `replies.answerChars` | how many characters were handed back |
+| `replies.segmentCount` | how many assistant bubbles that reply was joined from |
+| `origin.messageId` | the message the answer was handed back to |
+
+The point of `send.attempts` beside `send.outcome` is that "confirmed quota, no
+blind retry" becomes something a reader can check rather than believe: one
+attempt, one verdict, and an answer file that was kept when the handback itself
+failed (`deliveryUncertain`, with its path printed, never re-sent automatically).
+
+## The opt-in Gemini DOM adapter, and the read-only preflight
+
+One destination can name a shipped page read instead of pasting its own:
+
+```json
+{
+  "Gemini": {
+    "urlPrefix": "https://gemini.example/app/",
+    "composer": { "nameRegex": "Enter a prompt here" },
+    "send":     { "key": "Enter" },
+    "reply":    { "expression": "..." },
+    "observe":  { "adapter": "gemini-dom" }
+  }
+}
+```
+
+`observe.adapter` and `observe.readExpression` are the same setting and are
+refused together (`RLY403`); an adapter name this repository does not ship is
+refused rather than guessed (`RLY403`). The adapter supplies only the read
+expression and, if the config does not name one, the conversation key regex. It
+never supplies a tab, a composer, a route, a cookie or a credential, and it does
+not change how completion is decided: `observe.completion` stays the marker
+unless the destination itself says otherwise.
+
+`templates/gemini-dom.read.js` is that expression. It is one self-contained
+JavaScript expression that returns the same generic page model any hand-written
+expression returns, plus a `diagnostics` object only the preflight prints. Three
+things about it are deliberate:
+
+- **tiered selectors.** Tier 1 is a semantic custom element or a `data-test-id`,
+  tier 2 a bilingual aria label or a plain class, tier 3 a structural fallback.
+  The first tier that matches wins, and a tier-2/3 win is reported as
+  `degraded`, so upstream DOM drift shows up in the preflight output instead of
+  in a silent behaviour change.
+- **the reasoning block is never the answer.** Gemini renders its thinking next
+  to the answer and can reuse the answer's own class inside it, so the reasoning
+  containers are subtracted by containment, not by wording. A turn with a
+  reasoning block and no separable answer is reported as an answer that could not
+  be read — never as the reasoning.
+- **structural signals only.** `streaming` is the page's stop control being
+  present and visible; `complete` needs that control to be gone *and* the last
+  assistant turn to carry its action bar. A disabled send control under text, or
+  a visible error surface, is reported as a diagnostic string in `send.detail`
+  and never as `quota_exceeded`: the terminal verdicts are reserved for signals a
+  page can only produce one way.
+
+### `-Mode preflight`: read-only, and before any request exists
+
+```powershell
+./scripts/Relay-Tracked.ps1 -ConfigPath ./relay.tracked.json -Mode preflight -Destination Gemini
+```
+
+The preflight binds the tab, runs that destination's own read expression once and
+reports what came back: turn and answer counts, how many answers could be paired
+with a user turn, whether the page exposes a completion signal, the current
+`complete`/`streaming`/`send` reading, the selector slots that matched, and a
+warning line for every degraded tier. It prints a hashed conversation
+fingerprint, never the URL.
+
+It types nothing, sends nothing, clicks nothing, creates nothing, removes nothing
+and does not touch the local store — nothing is written until a request exists.
+That is what makes it safe to run on a signed-in page whose conversation must not
+gain a question: the preflight reads the conversation that is already there. A
+page that matches nothing is a loud stop (`RLY444`), not an empty report.
+
+What it cannot prove, and does not claim: that a send is accepted, that the
+question turn appears, or that an answer completes. Those need one live request,
+which stays the operator's decision. The short version of that recipe:
+
+1. `-Mode preflight -Destination Gemini` — confirm counts, no degraded warnings,
+   and `pageSignal=True`.
+2. `-Mode start` without `-Execute` — names the tab, the fingerprint, the marker
+   and the prompt file; types nothing.
+3. One short benign question with `-Execute -CreateAutomation`, then watch
+   `-Mode status` show `ticks`, `send=accepted` and, eventually, `delivered`.
+4. If it goes quiet, `-Mode status` now says whether the runs stopped or the page
+   did, which is the whole point of the heartbeat above.
 
 ## Eight signed-in pages, run live
 
@@ -649,14 +814,99 @@ concurrent-write bug described above; their receipts had already been produced,
 so both were reconciled from the originating chat and the reconciliation is
 recorded as an event in the store, not passed off as a scheduled write.
 
+## What the references settled, and what was deliberately not taken
+
+Four public projects were read while adding the heartbeat, the send verdict and
+the Gemini adapter. No code was copied from any of them; what follows is the
+lesson, and where it went.
+
+**`Harzva/web-ai-subagent`** (a zero-dependency local subagent over the same kind
+of signed-in web pages; its `docs/ADAPTER-PROTOCOL.md` and
+`src/adapters/gemini.mjs` are the scoped implementation reference):
+
+- *Tiered selectors with a degradation warning.* Its adapter protocol requires
+  every selector slot to be an ordered list of tier 1 (semantic element or
+  `data-test-id`), tier 2 (bilingual aria label or plain class) and tier 3
+  (structural) candidates, and emits a warning when a lower tier is used, so
+  upstream DOM drift is noticed early. Taken as the shape of
+  `templates/gemini-dom.read.js`: the first tier that matches wins, and every
+  tier-2/3 win is reported as `degraded` by the preflight.
+- *A dedicated stop control as the streaming signal.* Its protocol lists
+  `stopBtn` as its own required slot and calls it "critical for streaming
+  stability detection", separate from the send button. Taken as `streaming`, and
+  as half of `complete`.
+- *Reasoning must not leak into the answer.* It documents that a reasoning block
+  often reuses the very class the final answer uses, and that the answer
+  container has to be targeted or the reasoning excluded. Taken as the
+  containment subtraction in the adapter, plus the rule that a turn with a
+  reasoning block and no separable answer reads as an unreadable answer rather
+  than as the reasoning.
+- *A conversation URL regex with one capture group, kept JSON-safe.* Taken as the
+  adapter's default `conversationRegex` for the fingerprint — hashed, never
+  stored — while the composer and the tab stay the operator's own settings.
+- *Adapter hygiene: no local paths, addresses or secrets.* Its
+  `validateAdapter()` refuses them outright. Taken as a test in both suites.
+- *Honest walls versus transient busy.* It separates login/CAPTCHA walls from
+  retryable overload wording. **Only half taken**: the repo already refuses
+  wording-based quota matching (the measured page fires `次数` with no limit in
+  force, and `send_rejected` is terminal), so the Gemini adapter reports a
+  structural hint in `send.detail` and never a terminal verdict.
+
+**`Zen4-bit/Proxima`** (multi-provider MCP over logged-in browser sessions):
+
+- *Conversation identity lives on the provider side and is referenced, never
+  re-created.* Its Session routing keeps the conversation with the site and
+  identifies a session by reference. Taken as the shape of our identity: a
+  destination plus a hashed conversation key, with a rebind that must prove the
+  fingerprint matches before anything is collected.
+- *Response framing by renderer-level interception.* Proxima captures streaming
+  tokens straight from provider websocket and HTTP responses, which is why its
+  output is smooth and its selectors are few. **Not taken, on purpose.** This
+  relay reads only the rendered DOM through one documented page expression: no
+  private protocol, no token stream, no page storage, no cookie. The cost is
+  that completion needs a page signal plus the marker; the benefit is that there
+  is nothing here that has to be re-engineered when a provider changes an
+  internal API, and nothing that behaves like credentialed interception.
+
+**`mvanhorn/agent-tincan`** (durable request/reply queues between agents):
+
+- *A named stuck state with a reason, and a growing silence that is itself the
+  signal.* Its `tincan top` sorts stuck agents first and names why (`claim
+  lapsed`, `woken, silent 15m`, `oldest queued 2h`), and an agent whose wait loop
+  died is visible as a growing last-seen. Taken directly as `ticks_stopped` /
+  `no_progress` / `no_tick_since_created`, as the heartbeat fields, and as the
+  refusal to let a stall change any state.
+- *Tell the asker once, not every tick.* Its stale-claim notice is sent once.
+  Taken as one `tick_stalled` event per episode.
+- *A durable reply that survives a lost poll, and is never invented.* Its replies
+  start unseen, come back on the next poll, and the relay nudges a bounded number
+  of times. Taken as the recorded handback: the answer file and its delivery
+  state are kept, a failed handback is `uncertain` and printed with its path, and
+  it is still never re-sent automatically — a duplicate handback into someone's
+  chat is worse than a visible unfinished one.
+- *Status says whose request, never what was asked.* Taken as a rule for every
+  new field: counts, hashes, reason codes and paths, never question or answer
+  text.
+
+*(Optional, read for its failure-state vocabulary: `llm-api-pool`-style gateways
+score a channel down rather than queueing behind it, cool down after a run of
+failures with a growing backoff, and explicitly ignore a quota reading older than
+`QUOTA_STALE_SECONDS` so a stale reading cannot park a channel forever. The
+useful part here is the last one: the heartbeat is what tells a stale reading
+from a current one, and `send.outcome` is only ever reported beside the attempt
+that produced it.)*
+
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-111 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
+124 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
 block-to-line reconstruction, the native-summary completion path, the
-bare-selector composer and the store lock),
-plus the raw suite, the data audit and the page-side boundary rule in
-`tests/page-text.test.js`. Verified by reading the installed CLI (`orca 1.4.304`):
+bare-selector composer, the store lock, the tick heartbeat and its three stall
+verdicts, the single-attempt send verdicts, a 40k-character three-bubble handback,
+and the Gemini adapter's config, preflight and read-only guarantees),
+plus the raw suite, the data audit, the page-side boundary rule in
+`tests/page-text.test.js` and the adapter's own DOM test in
+`tests/gemini-dom.test.js`. Verified by reading the installed CLI (`orca 1.4.304`):
 `orca automations create|edit|remove|list|show|trigger-options --help`, and
 `orca orchestration reply --help` (`--id`, `--body-file`, `--from`).
 
@@ -730,6 +980,13 @@ automation id from that run appears in this repository.)
    setting, but it means the chat gets a message every minute, so the default is
    silence and an answer with a chat origin is kept in the local answer file
    until someone reads it.
+7. The Gemini adapter's own selectors on a live page. They are tiered, they are
+   exercised against a stand-in DOM, and `-Mode preflight` measures them on the
+   real page read-only — but this pass deliberately sent no question to that
+   page, so the adapter's `streaming`/`complete` pair and its user-turn selector
+   are unmeasured until an operator runs the preflight and then one live request.
+   Nothing in the adapter falls back to a guess if a tier misses: a page it
+   cannot read reports `RLY444` at preflight, or simply never completes.
 
 ## A small, safe live trial
 
