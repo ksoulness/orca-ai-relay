@@ -408,6 +408,15 @@ Two consequences are recorded rather than smoothed over:
   Without that signal, a suffix could only be trusted once the text stopped
   changing, which is the very guess the marker rule exists to avoid.
 
+So the readable ending on such a page is an **answer-shape** requirement, not a
+config trick: ask for Markdown, and ask for the marker as its own final paragraph
+after a blank line, with nothing before or after it in that paragraph. A fenced
+code block would do as well in principle but is *unverified* on a page with no
+`<pre>`/`<code>` anywhere in it, so the paragraph is the shape to try first. If the
+renderer still welds the marker into the last paragraph, the honest conclusion is
+that this page cannot be completed by a line-defined marker, not that the rule
+should be relaxed.
+
 `conversationRegex` picks the conversation key out of the tab URL (whole match
 if it has no capture group, group 1 otherwise, or the group `conversationGroup`
 names). Only a hash of destination plus key is stored — never the URL.

@@ -303,6 +303,37 @@ attributes). Without such a signal a suffix could only be trusted once the text
 stops changing, which is precisely the assumption the marker rule exists to avoid,
 so it was not built rather than built weakly.
 
+What *is* prepared for `AGY`, as a local private setup for one bounded run, is the
+strict marker mode with a block-based read. Verified read-only, not by sending:
+
+- the destination keeps `completion` unset (so it stays `marker`), carries no
+  `summary` block and no suffix shortcut, and its read and reply expressions both
+  go through the rendered-block helper rather than raw text;
+- the read reports **rendered** lines: on the answers already on that page, a
+  markdown answer comes back as 5 rendered lines from three paragraphs plus a
+  two-item list, while a 101-source-line plain-text answer comes back as **1**
+  rendered line — which is exactly the difference the reader must respect;
+- the page reports no completion or streaming signal at all, so completion can
+  only come from the marker plus a settled read (two identical reads a minute
+  apart), never from a guess.
+
+The one bounded run therefore has to be handed to the operator with an answer
+shape, not a config trick: a body that asks for **Markdown** — a one-line lead
+paragraph, an unordered list of three items, an ordered list of two — and then
+asks, after a blank line, for a **final paragraph that contains nothing but the
+marker**, with explicit instructions not to put it in a list, not in a code
+fence, not bold or italic, with nothing before or after it. A fenced code block
+would be the second-best shape and is *unverified* on that page: no `<pre>` or
+`<code>` exists in any answer there, so whether a fence renders as its own block
+is not known.
+
+Status of the strict mode on `AGY` after all of this: **unconfirmed**. Nothing
+has been sent to that page in this pass, so no answer has been observed with a
+marker in a final block of its own. If the single bounded run produces that block,
+the strict path is confirmed; if the renderer welds the marker into the last
+paragraph, the strict mode on that page stays unconfirmed rather than being
+loosened — that is the outcome to expect and it is the honest one.
+
 What the pass found, and what changed because of it:
 
 - **One reply, several bubbles.** `Dot` and `Muse网页` each answered in three
