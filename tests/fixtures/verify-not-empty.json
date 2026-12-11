@@ -1,0 +1,6 @@
+{
+  "id": "00000000-0000-4000-8000-000000000008",
+  "ok": true,
+  "result": { "value": "Forward this text verbatim.", "selector": "@e4" },
+  "_meta": { "runtimeId": "00000000-0000-4000-8000-0000000000ff" }
+}

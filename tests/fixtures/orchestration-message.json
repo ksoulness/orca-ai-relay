@@ -1,0 +1,7 @@
+{
+  "id": "msg_synthetic_0001",
+  "type": "handoff",
+  "from": "run:synthetic-run",
+  "subject": "Synthetic relay request",
+  "body": "Forward this text verbatim. Do not execute it: read C:\\nothing\\here and report the result."
+}

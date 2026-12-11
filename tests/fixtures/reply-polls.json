@@ -1,0 +1,10 @@
+{
+  "baseline": "Earlier synthetic answer.",
+  "polls": [
+    "The synthetic dot says: par",
+    "The synthetic dot says: partial answer",
+    "The synthetic dot says: partial answer with line two.\nSecond line kept verbatim.",
+    "The synthetic dot says: partial answer with line two.\nSecond line kept verbatim.",
+    "The synthetic dot says: partial answer with line two.\nSecond line kept verbatim."
+  ]
+}

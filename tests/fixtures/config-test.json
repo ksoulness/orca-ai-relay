@@ -1,0 +1,20 @@
+{
+  "worktree": "all",
+  "dot": {
+    "urlPrefix": "https://web-dot.example/dots/conversation-alpha",
+    "pageId": "",
+    "worktreeId": ""
+  },
+  "composer": {
+    "roleRegex": "^textbox$",
+    "nameRegex": "Message dot",
+    "index": null
+  },
+  "send": { "key": "Enter" },
+  "reply": {
+    "expression": "(() => 'synthetic')()",
+    "settleMs": 1,
+    "pollMs": 1,
+    "timeoutMs": 5000
+  }
+}

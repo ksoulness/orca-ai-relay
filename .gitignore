@@ -1,0 +1,7 @@
+# Local, machine-specific relay settings and message payloads
+dot-relay.json
+message*.txt
+reply*.txt
+*.local.json
+*.log
+.relay/

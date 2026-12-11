@@ -1,0 +1,18 @@
+{
+  "id": "00000000-0000-4000-8000-000000000006",
+  "ok": true,
+  "result": {
+    "origin": "https://web-dot.example",
+    "url": "https://web-dot.example/dots/conversation-alpha",
+    "title": "dot",
+    "browserPageId": "22222222-2222-4222-8222-222222222222",
+    "refs": {
+      "e1": { "name": "Message dot", "role": "textbox" },
+      "e2": { "name": "Message dot", "role": "textbox" },
+      "e3": { "name": "Send", "role": "button" }
+    },
+    "removedRefs": [],
+    "snapshot": "- textbox \"Message dot\" [ref=e1]\n- textbox \"Message dot\" [ref=e2]\n- button \"Send\" [ref=e3]"
+  },
+  "_meta": { "runtimeId": "00000000-0000-4000-8000-0000000000ff" }
+}

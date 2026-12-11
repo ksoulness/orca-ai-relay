@@ -1,0 +1,22 @@
+{
+  "worktree": "all",
+  "dot": {
+    "urlPrefix": "https://web-dot.example/dots/conversation-id",
+    "pageId": "",
+    "worktreeId": ""
+  },
+  "composer": {
+    "roleRegex": "^textbox$",
+    "nameRegex": "Message dot",
+    "index": null
+  },
+  "send": {
+    "key": "Enter"
+  },
+  "reply": {
+    "expression": "",
+    "settleMs": 3000,
+    "pollMs": 2000,
+    "timeoutMs": 240000
+  }
+}
