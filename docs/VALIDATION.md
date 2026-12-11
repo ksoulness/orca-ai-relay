@@ -205,7 +205,7 @@ automation id is reproduced here.
 | `Dot` | delivered | `marker_and_quiescence` | 3 (joined) | 131 lines / 2066 chars | yes | yes |
 | `gpt` | delivered | `page_signal_and_marker` | 1 | 100 lines / 1028 chars | yes | yes |
 | `gpt` (heavier retry) | delivered | `page_signal_and_marker` | 1 | 200 lines / 2529 chars | yes | yes |
-| `Muse网页` | delivered | `page_signal_and_marker` | 1 | 100 lines / 1031 chars | yes | yes |
+| `Muse网页` | delivered | `page_signal_and_marker` | 3 (joined) | 100 lines / 1031 chars | yes | yes |
 | `AGY` | delivered | `marker_and_quiescence` | 1 | 100 lines / 1228 chars | yes | yes |
 | `Claude` | delivered | `page_signal_and_marker` | 1 | 100 lines / 1177 chars | yes | yes |
 | `豆包` | delivered | `marker_and_quiescence` | 1 | 100 lines / 1422 chars | yes | yes |
@@ -219,11 +219,13 @@ middle and final checks in place and the marker line stripped.
 
 What the pass found, and what changed because of it:
 
-- **One reply, several bubbles.** `Dot` answered in three distinct assistant
-  bubbles with the marker only on the last. The tracked path joined them in page
-  order via the new optional `observe.answerTurns`, recorded the count and the
-  per-bubble hashes, and handed the whole reply back once. The ambiguity rules
-  were unchanged and are still tested.
+- **One reply, several bubbles.** `Dot` and `Muse网页` each answered in three
+  distinct assistant bubbles (402/412/256 chars on `Muse网页`) with the marker
+  only on the last. The tracked path joined them in page order via the new
+  optional `observe.answerTurns`, recorded the count and the per-bubble hashes,
+  and handed the whole reply back once; on `Muse网页` the joined text equals the
+  delivered file character for character. The ambiguity rules were unchanged and
+  are still tested.
 - **A composer with no accessible name.** `豆包` has no textbox in the
   interactive snapshot, and `AGY`'s composer is an unnamed `contenteditable`.
   Both were reached with the new `composer.selector`, and `AGY`'s send button

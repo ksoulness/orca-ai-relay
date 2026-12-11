@@ -397,7 +397,7 @@ page or message ids, no text.
 | `Dot` | once | confirmed | quiescence | 3 | 131 lines / 2066 chars | first, middle, final | yes | yes |
 | `gpt` | once | confirmed | page signal | 1 | 100 lines / 1028 chars | first, middle, final | yes | yes |
 | `gpt` (heavier retry) | once | confirmed | page signal | 1 | 200 lines / 2529 chars | first, middle, final | yes | yes |
-| `Muse网页` | once | confirmed | page signal | 1 | 100 lines / 1031 chars | first, middle, final | yes | yes |
+| `Muse网页` | once | confirmed | page signal | 3 | 100 lines / 1031 chars | first, middle, final | yes | yes |
 | `AGY` | once | confirmed | quiescence | 1 | 100 lines / 1228 chars | first, middle, final | yes | yes |
 | `Claude` | once | confirmed | page signal | 1 | 100 lines / 1177 chars | first, middle, final | yes | yes |
 | `豆包` | once | confirmed | quiescence | 1 | 100 lines / 1422 chars | first, middle, final | yes | yes |
@@ -412,7 +412,9 @@ one automation created and removed. What each page needed, briefly:
   list virtualises: off-screen turns only expose `textContent`, so the read
   expression needs the fallback above or a live request looks like it vanished.
   It also splits one reply across three assistant bubbles; the joined handback
-  kept page order, and the marker only ever sat on the last bubble.
+  kept page order, and the marker only ever sat on the last bubble. `Muse网页`
+  did the same three-bubble split, and its joined text matches the delivered
+  file character for character.
 - `gpt` — its own per-turn state attribute is a real completion signal, so the
   answer is delivered on the read that sees `complete`, without waiting for
   quiescence.
