@@ -215,6 +215,36 @@ second question in the conversation, and the trial would treat it as somebody
 else's turn. Wait for the page's own limit to clear, then start a new request.
 The old one is terminal and keeps its record.
 
+## A request ended `quota_blocked`, and the requester got a status notice
+
+That is the intended outcome for a page that accepted the question and then
+refused to answer it. `-Mode status` prints what the page said, and nothing in
+that line is page content:
+
+```text
+req-…  quota_blocked  AGY  origin=orchestration  notified=True  reason=quota_card_in_answer
+    ticks=1 lastTick=just now silent=0 stalled=yes(quota_reported)  send=accepted/ok attempts=1
+    page limit: kind=third_party_usage_limit  model=…  resets in=…  scope=own_turn
+    status notice handed back (status): …\replies\req-….status.txt
+```
+
+What to do: wait for the window the page named, then start a **new** request. Do
+not retype the old question into the same conversation to "try again" — that is
+a second question, and the trial would treat it as somebody else's turn. The
+closed request keeps its record and its status notice; nothing is scheduled and
+nothing is retried.
+
+If `scope` is not `own_turn`, the card was seen but could not be tied to your
+request's turn (usually because that page does not report which user turn each
+answer belongs to). Nothing was closed on it, and the request kept waiting.
+Either supply an `observe` read that reports `answerTurns`, or keep `action` at
+its default `report`, which never closes anything.
+
+If the notice is `uncertain`, the handback call failed. The notice itself is
+still on disk at the path `-Mode status` printed, and it is never re-sent
+automatically: repeating a handback into someone's chat is worse than a notice
+that has to be read from the store.
+
 ## The preflight says the page does not match the destination
 
 `RLY444` means the read expression returned neither user turns nor assistant

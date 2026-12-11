@@ -94,6 +94,11 @@ the page. It issues no `fill`, `keypress`, `click`, `automations` or reply call,
 so the surface above is the whole surface, and the preflight cannot type, send,
 create or remove anything.
 
+A destination with `observe.quota` costs one more read-only `eval` per tick and
+per preflight: the same `orca eval --page <id> --expression <js> --json` call,
+carrying the shipped limit-card classifier with that destination's selector
+substituted in. No new verb, no write, no authority is added by it.
+
 What the help text settled, and what it did not:
 
 - `--trigger` accepts a five-field cron expression, so "every minute" is

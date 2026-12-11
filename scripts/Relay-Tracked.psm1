@@ -47,7 +47,12 @@ $script:TrackingLiveStates = @('planned', 'sending', 'sent', 'answered')
 # and only finishes housekeeping (removing its temporary automation).
 $script:TrackingTerminalStates = @(
     'delivered', 'timed_out', 'send_rejected', 'uncertain_dispatch',
-    'manual_intervention', 'superseded', 'abandoned', 'failed'
+    'manual_intervention', 'superseded', 'abandoned', 'failed',
+    # The page accepted the question and then answered it with an explicit limit
+    # card instead of an answer. Nothing will arrive by waiting, so the request is
+    # closed - but only after a turn-scoped classifier says the card belongs to
+    # our own turn, and only with a status notice handed back to the requester.
+    'quota_blocked'
 )
 
 $script:DefaultTrackingInstruction = 'When you have finished answering, end your reply with this exact line on its own, unchanged, with nothing after it: {marker}'
@@ -456,6 +461,22 @@ function Test-TrackingStall {
         $result.stalled = $true
         $result.reason = 'no_progress'
         $result.report = ("{0} consecutive ticks read the same page and the request did not move; the tab may be closed or another conversation, or the answer may still be coming" -f $silent)
+    }
+    elseif ([bool](Get-TrackedPath $Record 'quota.present')) {
+        # The page already answered with a limit card. Runs are arriving and the
+        # page is not going to change, so "no progress" is the wrong thing to say:
+        # the waiting itself is the finding.
+        $result.stalled = $true
+        $result.reason = 'quota_reported'
+        $detail = New-Object System.Collections.Generic.List[string]
+        $kind = [string](Get-TrackedPath $Record 'quota.kind')
+        $detail.Add(("the page answered this request with a limit card ({0})" -f $(if ($kind) { $kind } else { 'kind not captured' })))
+        if ([string](Get-TrackedPath $Record 'quota.model')) { $detail.Add(("model: {0}" -f [string](Get-TrackedPath $Record 'quota.model'))) }
+        if ([string](Get-TrackedPath $Record 'quota.resetIn')) { $detail.Add(("resets in {0}" -f [string](Get-TrackedPath $Record 'quota.resetIn'))) }
+        if (-not [bool](Get-TrackedPath $Record 'quota.confirmed')) {
+            $detail.Add('the card could not be tied to this request''s own turn, so nothing was closed on it')
+        }
+        $result.report = ($detail -join '; ')
     }
     return $result
 }
@@ -868,6 +889,10 @@ function New-TrackingRecord {
             answerChars = 0
             segmentCount = 0
             segments    = @()
+            # A status notice is not an answer. It is kept beside the answer file,
+            # never in it, so a page that refused the turn can never look like a
+            # page that answered it.
+            statusPath  = ''
         }
         delivery                = [pscustomobject]@{
             kind        = [string](Get-RelayField $Origin 'kind')
@@ -878,6 +903,9 @@ function New-TrackingRecord {
             receipt     = ''
             confirmed   = $false
             uncertain   = $false
+            # What was handed back: a verbatim answer, or a status notice about a
+            # page that refused to produce one.
+            payload     = ''
         }
         automation              = [pscustomobject]@{
             id                = ''
@@ -898,6 +926,19 @@ function New-TrackingRecord {
             longestSilence  = 0
             lastReason      = ''
             stalledReported = $false
+        }
+        # What the page's own limit card said, when one is configured for this
+        # destination. `confirmed` is this module's own verdict, not the page's:
+        # it is true only when the card sits in the answer our anchored turn owns.
+        quota                   = [pscustomobject]@{
+            present   = $false
+            confirmed = $false
+            kind      = ''
+            model     = ''
+            resetIn   = ''
+            scope     = ''
+            at        = ''
+            seenTicks = 0
         }
         deadlineAt              = $deadline.ToString('o')
         lateGraceUntil          = $deadline.AddMilliseconds($LateGraceMs).ToString('o')
@@ -941,6 +982,191 @@ function Get-TrackingAdapter {
         conversationRegex = '/app/([0-9A-Za-z_-]{8,})'
         conversationGroup = 1
     }
+}
+
+function Get-TrackingQuotaClassifierNames {
+    <# The limit-card classifiers this repository ships. Any other name is refused. #>
+    return @('agy-quota-card')
+}
+
+function Get-TrackingQuotaClassifier {
+    <#
+      A shipped, opt-in limit-card classifier, with one destination's own answer
+      selector written into it.
+
+      The selector is a configuration value, not a shipped guess: only the
+      operator can say how that page exposes a single assistant answer. The
+      classifier itself is shipped and tested, and it reads exactly one element -
+      the newest answer the selector matches - so an older card left in the
+      conversation can never be mistaken for the limit in force.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [string]$AnswerSelector,
+        [string]$BannerSelector
+    )
+    $shipped = @(Get-TrackingQuotaClassifierNames)
+    if ($shipped -notcontains $Name) {
+        throw (New-RelayFailure 'RLY403' ("observe.quota.classifier '{0}' is not one of the shipped classifiers ({1}); an unknown classifier is refused rather than guessed" -f $Name, ($shipped -join ', ')))
+    }
+    if ([string]::IsNullOrWhiteSpace($AnswerSelector)) {
+        throw (New-RelayFailure 'RLY403' 'observe.quota.answerSelector is required: the CSS selector of ONE assistant answer bubble on that page, because the classifier reads the newest answer and never scans the conversation')
+    }
+    $templateDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'templates'
+    $path = Join-Path $templateDir 'agy-quota.read.js'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw (New-RelayFailure 'RLY403' ("the shipped classifier '{0}' has no expression at its documented place; reinstall this repository instead of hand-writing one" -f $Name))
+    }
+    $source = [System.IO.File]::ReadAllText($path)
+    $answerToken = "'__ANSWER_SELECTOR__'"
+    $bannerToken = "'__BANNER_SELECTOR__'"
+    if (-not $source.Contains($answerToken) -or -not $source.Contains($bannerToken)) {
+        throw (New-RelayFailure 'RLY403' ("the shipped classifier '{0}' lost one of its substitution tokens; the file in this repository is not the one this build expects" -f $Name))
+    }
+    # A JSON string literal is a valid JavaScript string literal, so a selector
+    # containing a quote or a backslash survives the substitution unchanged.
+    $answerLiteral = ConvertTo-Json -InputObject ([string]$AnswerSelector) -Compress
+    $bannerLiteral = ConvertTo-Json -InputObject ([string]$BannerSelector) -Compress
+    $expression = $source.Replace($answerToken, $answerLiteral).Replace($bannerToken, $bannerLiteral)
+    return [pscustomobject]@{
+        name           = $Name
+        expressionPath = $path
+        readExpression = $expression
+    }
+}
+
+function ConvertTo-TrackingQuotaField {
+    <#
+      One captured field of a limit card: a fact about the limit, never the
+      conversation. One line, bounded, and dropped entirely if it looks like an
+      address or a link.
+    #>
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    $text = ([string]$Value) -replace '\s+', ' '
+    $text = $text.Trim()
+    if ($text -eq '' -or $text.Length -gt 48) { return '' }
+    if ($text.Contains('@') -or $text -match 'https?://' -or $text -match '(?i)\bwww\.') { return '' }
+    return $text
+}
+
+function ConvertTo-TrackingQuotaSignal {
+    <#
+      Normalises what the limit-card classifier returned. Everything is optional
+      except its own verdict: a page that says nothing yields `present = false`
+      with a reason, which is reported rather than guessed around.
+    #>
+    param($Value, [Parameter(Mandatory)][string]$What)
+    if ($null -eq $Value) {
+        throw (New-RelayFailure 'RLY445' "$What returned nothing; the quota classifier must return an object describing the newest answer")
+    }
+    $doc = $Value
+    if ($Value -is [string]) {
+        if ([string]::IsNullOrWhiteSpace($Value)) {
+            throw (New-RelayFailure 'RLY445' "$What returned an empty string; the quota classifier must return an object describing the newest answer")
+        }
+        try { $doc = $Value | ConvertFrom-Json -Depth 16 }
+        catch { throw (New-RelayFailure 'RLY445' "$What returned text that is not JSON; the quota classifier must return an object describing the newest answer") }
+    }
+    if ($doc -isnot [System.Management.Automation.PSCustomObject]) {
+        throw (New-RelayFailure 'RLY445' "$What returned $($doc.GetType().Name) instead of an object; the quota classifier must return an object describing the newest answer")
+    }
+    $index = -1
+    [void][int]::TryParse([string](Get-RelayField $doc 'index'), [ref]$index)
+    $answers = 0
+    [void][int]::TryParse([string](Get-RelayField $doc 'answers'), [ref]$answers)
+    return [pscustomobject]@{
+        present = [bool](Get-RelayField $doc 'present')
+        kind    = ConvertTo-TrackingQuotaField -Value (Get-RelayField $doc 'kind')
+        model   = ConvertTo-TrackingQuotaField -Value (Get-RelayField $doc 'model')
+        resetIn = ConvertTo-TrackingQuotaField -Value (Get-RelayField $doc 'resetIn')
+        index   = $index
+        answers = $answers
+        scope   = [string](Get-RelayField $doc 'scope')
+        reason  = [string](Get-RelayField $doc 'reason')
+    }
+}
+
+function Read-TrackingQuotaSignal {
+    <# One read-only page read for the limit card, scoped by the page code to the newest answer. #>
+    param(
+        [Parameter(Mandatory)][scriptblock]$Orca,
+        [Parameter(Mandatory)][string]$PageId,
+        [Parameter(Mandatory)]$QuotaConfig
+    )
+    $classifier = Get-TrackingQuotaClassifier -Name ([string](Get-RelayField $QuotaConfig 'classifier')) `
+        -AnswerSelector ([string](Get-RelayField $QuotaConfig 'answerSelector')) `
+        -BannerSelector ([string](Get-RelayField $QuotaConfig 'bannerSelector'))
+    $raw = Invoke-RelayOrca -Orca $Orca -Argv @('eval', '--page', $PageId, '--expression', $classifier.readExpression, '--json')
+    $result = ConvertFrom-RelayEnvelope -Json $raw -What 'orca eval (quota classifier)'
+    return (ConvertTo-TrackingQuotaSignal -Value (Get-RelayField $result 'result') -What 'the quota classifier')
+}
+
+function Resolve-TrackingQuota {
+    <#
+      Whether a limit card the page reported belongs to THIS request.
+
+      The classifier says which answer the card sits in; this function decides
+      whether that answer is the one our anchored user turn owns, using the same
+      `answerTurns` pairing the multi-bubble join already relies on. A card that
+      cannot be tied to our turn is reported as `unconfirmed` and can never close
+      a request: a false positive here would end a live question that never
+      failed.
+    #>
+    param(
+        [Parameter(Mandatory)]$Model,
+        [Parameter(Mandatory)]$Signal,
+        [int]$AnchorTurnIndex = -1
+    )
+    $resolution = [pscustomobject]@{
+        present   = $false
+        confirmed = $false
+        kind      = ''
+        model     = ''
+        resetIn   = ''
+        index     = -1
+        answers   = 0
+        scope     = ''
+        reason    = ''
+    }
+    if (-not $Signal.present) {
+        $resolution.reason = $Signal.reason
+        return $resolution
+    }
+    $resolution.present = $true
+    $resolution.kind = $Signal.kind
+    $resolution.model = $Signal.model
+    $resolution.resetIn = $Signal.resetIn
+    $resolution.index = $Signal.index
+    $resolution.answers = $Signal.answers
+
+    $answerTurns = @(Get-RelayField $Model 'answerTurns')
+    $answerCount = @(Get-RelayField $Model 'answers').Count
+    if ($answerTurns.Count -ne $answerCount -or $answerCount -eq 0) {
+        $resolution.scope = 'unconfirmed'
+        $resolution.reason = 'the page did not pair its answers with user turns, so the card cannot be tied to this request''s turn'
+        return $resolution
+    }
+    if ($Signal.index -lt 0 -or $Signal.index -ge $answerTurns.Count) {
+        $resolution.scope = 'unconfirmed'
+        $resolution.reason = 'the card sits in an answer the page cannot place in this conversation'
+        return $resolution
+    }
+    $cardTurn = $answerTurns[$Signal.index]
+    if ($null -eq $cardTurn) {
+        $resolution.scope = 'unconfirmed'
+        $resolution.reason = 'the answer holding the card is not paired with any user turn'
+        return $resolution
+    }
+    if ([int]$cardTurn -ne $AnchorTurnIndex) {
+        $resolution.scope = 'another_turn'
+        $resolution.reason = 'the card sits in another turn''s answer, not this request''s answer'
+        return $resolution
+    }
+    $resolution.confirmed = $true
+    $resolution.scope = 'own_turn'
+    $resolution.reason = 'the card sits in this request''s own answer'
+    return $resolution
 }
 
 function Get-TrackingConfig {
@@ -1041,7 +1267,7 @@ function Get-TrackingConfig {
         if ($null -eq $observe) {
             throw (New-RelayFailure 'RLY402' "destination '$name' has no observe block; the tracked trial needs observe.readExpression for that page, and a destination without one is refused rather than guessed")
         }
-        Assert-RelayAllowedKeys -Object $observe -Allowed @('readExpression', 'adapter', 'conversationRegex', 'conversationGroup', 'completion', 'summary') -Where "observe of '$name'"
+        Assert-RelayAllowedKeys -Object $observe -Allowed @('readExpression', 'adapter', 'conversationRegex', 'conversationGroup', 'completion', 'summary', 'quota') -Where "observe of '$name'"
         $readExpression = [string](Get-RelayField $observe 'readExpression')
         $adapterName = [string](Get-RelayField $observe 'adapter')
         if (-not [string]::IsNullOrWhiteSpace($adapterName) -and -not [string]::IsNullOrWhiteSpace($readExpression)) {
@@ -1096,6 +1322,38 @@ function Get-TrackingConfig {
             throw (New-RelayFailure 'RLY403' "destination '$name' carries observe.summary but completes on the marker; the two are separate modes, choose one")
         }
 
+        # An explicit limit card, opt-in per destination. `report` only records
+        # what the page said and keeps waiting; `send_rejected` closes the request
+        # as quota_blocked, and only when the card sits in this request's own
+        # answer. The terminal shape is refused without a shipped classifier,
+        # because a hand-rolled match must never be able to end a live request.
+        $quotaNode = Get-RelayField $observe 'quota'
+        $quota = $null
+        if ($null -ne $quotaNode) {
+            Assert-RelayAllowedKeys -Object $quotaNode -Allowed @('classifier', 'action', 'answerSelector', 'bannerSelector') -Where "observe.quota of '$name'"
+            $quotaClassifier = [string](Get-RelayField $quotaNode 'classifier')
+            $quotaAction = [string](Get-RelayField $quotaNode 'action')
+            if ([string]::IsNullOrWhiteSpace($quotaAction)) { $quotaAction = 'report' }
+            if ($quotaAction -notin @('report', 'send_rejected')) {
+                throw (New-RelayFailure 'RLY403' "destination '$name' observe.quota.action '$quotaAction' is not one of report, send_rejected")
+            }
+            if ([string]::IsNullOrWhiteSpace($quotaClassifier)) {
+                throw (New-RelayFailure 'RLY403' "destination '$name' has observe.quota without a classifier; name a shipped one ($((Get-TrackingQuotaClassifierNames) -join ', ')) instead of leaving the card unrecognised")
+            }
+            $quotaAnswerSelector = [string](Get-RelayField $quotaNode 'answerSelector')
+            $quotaBannerSelector = [string](Get-RelayField $quotaNode 'bannerSelector')
+            # Loading it here validates the name, the selector and the shipped
+            # file before a request exists, so a bad quota block cannot be
+            # discovered halfway through a live question.
+            [void](Get-TrackingQuotaClassifier -Name $quotaClassifier -AnswerSelector $quotaAnswerSelector -BannerSelector $quotaBannerSelector)
+            $quota = [pscustomobject]@{
+                classifier     = $quotaClassifier
+                action         = $quotaAction
+                answerSelector = $quotaAnswerSelector
+                bannerSelector = $quotaBannerSelector
+            }
+        }
+
         $target | Add-Member -NotePropertyName 'observe' -NotePropertyValue ([pscustomobject]@{
                 readExpression    = $readExpression
                 adapter           = $adapterName
@@ -1103,6 +1361,7 @@ function Get-TrackingConfig {
                 conversationGroup = $conversationGroup
                 completion        = $completionMode
                 expectedLists     = @($expectedLists)
+                quota             = $quota
             })
     }
 
@@ -1958,6 +2217,100 @@ function Start-TrackedRequest {
     finally { Exit-TrackingStoreLock -Lock $storeLock }
 }
 
+function New-TrackingStatusNotice {
+    <#
+      What a requester is told when the page refused to answer.
+
+      It is a status notice, not an answer: it never repeats page text, never
+      quotes the question and never pretends the chat said something it did not.
+      It carries only the request's own id, the destination's own name, and the
+      limit facts the classifier captured (a kind, and - when the page labels them
+      - a model and a reset window).
+
+      This is the "return status to the same original request before cleanup"
+      half of the quota path: without it, a requester who asked through an
+      orchestration message would hear nothing at all, because the answer is
+      never going to arrive.
+    #>
+    param(
+        [Parameter(Mandatory)]$Record,
+        [Parameter(Mandatory)]$Quota,
+        [string]$Destination
+    )
+    $id = [string](Get-RelayField $Record 'id')
+    $where = if ([string]::IsNullOrWhiteSpace($Destination)) { [string](Get-RelayField $Record 'destination') } else { $Destination }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add(("Relay status for request {0} on {1}: no answer was produced." -f $id, $where))
+    $lines.Add(("The page answered this request's question with an explicit limit instead of an answer ({0})." -f $(if ($Quota.kind) { $Quota.kind } else { 'a limit card' })))
+    if ($Quota.model) { $lines.Add(("The page named the model in effect: {0}." -f $Quota.model)) }
+    if ($Quota.resetIn) { $lines.Add(("It said the limit resets in {0}." -f $Quota.resetIn)) }
+    $lines.Add('Nothing was resent, no other destination was tried, and no automated retry is scheduled.')
+    $lines.Add('The request is closed. Ask again once the limit has cleared, as a new request.')
+    return ($lines -join "`n")
+}
+
+function Send-TrackedStatusNotice {
+    <#
+      Hand a status notice back to this request's own origin, by the same reply
+      call an answer would use, and record what happened.
+
+      The notice lives in its own file (`replies/<id>.status.txt`), never in the
+      answer file, and the record marks the handback `payload = status`, so
+      nothing downstream can read a refusal as an answer. A failed handback is
+      recorded as unconfirmed and is never re-sent automatically.
+    #>
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)]$Record,
+        [Parameter(Mandatory)]$Quota,
+        [Parameter(Mandatory)][scriptblock]$Orca,
+        [Parameter(Mandatory)][string]$StorePath,
+        [datetime]$Now = (Get-Date),
+        [switch]$Execute
+    )
+    $notice = New-TrackingStatusNotice -Record $Record -Quota $Quota
+    $replyDir = Join-Path $StorePath 'replies'
+    if (-not (Test-Path -LiteralPath $replyDir)) { New-Item -ItemType Directory -Path $replyDir -Force | Out-Null }
+    $path = Join-Path $replyDir ("{0}.status.txt" -f [string](Get-RelayField $Record 'id'))
+    [System.IO.File]::WriteAllText($path, $notice, [System.Text.UTF8Encoding]::new($false))
+    Set-TrackedPath -Record $Record -Path 'replies.statusPath' -Value $path
+
+    $plan = New-TrackingDeliveryPlan -Record $Record -ResultsTo ([string](Get-RelayField $Config 'resultsTo'))
+    Set-TrackedPath -Record $Record -Path 'delivery.payload' -Value 'status'
+    Set-TrackedPath -Record $Record -Path 'delivery.method' -Value $plan.method
+    Set-TrackedPath -Record $Record -Path 'delivery.verifiable' -Value ([bool]$plan.verifiable)
+
+    $outcome = [pscustomobject]@{ method = $plan.method; delivered = $false; uncertain = $false; note = '' }
+    if (@($plan.argvTemplate).Count -eq 0) {
+        Set-TrackedPath -Record $Record -Path 'delivery.deliveredAt' -Value $Now.ToString('o')
+        $outcome.note = ('the status notice is in the local reply file ({0}); this origin has no machine-confirmable reply call, so nothing was posted' -f $path)
+        return $outcome
+    }
+    if (-not $Execute) {
+        $outcome.note = ("the status notice is ready to hand back via {0} (add -Execute to send it)" -f $plan.method)
+        return $outcome
+    }
+
+    $argv = @($plan.argvTemplate | ForEach-Object { if ($_ -eq '<ANSWER_FILE>') { $path } else { $_ } })
+    try {
+        $receipt = Invoke-RelayOrca -Orca $Orca -Argv $argv
+        Set-TrackedPath -Record $Record -Path 'delivery.attempts' -Value ([int](Get-TrackedPath $Record 'delivery.attempts') + 1)
+        Set-TrackedPath -Record $Record -Path 'delivery.receipt' -Value $receipt
+        Set-TrackedPath -Record $Record -Path 'delivery.deliveredAt' -Value $Now.ToString('o')
+        Set-TrackedPath -Record $Record -Path 'delivery.confirmed' -Value $true
+        $outcome.delivered = $true
+        $outcome.note = 'the status notice was handed back to the origin, confirmed by the reply receipt'
+    }
+    catch {
+        Set-TrackedPath -Record $Record -Path 'delivery.attempts' -Value ([int](Get-TrackedPath $Record 'delivery.attempts') + 1)
+        Set-TrackedPath -Record $Record -Path 'delivery.uncertain' -Value $true
+        Add-TrackingEvent -Record $Record -Code 'status_handback_uncertain' -Detail $_.Exception.Message -Now $Now
+        $outcome.uncertain = $true
+        $outcome.note = ('the status handback failed, so it is unconfirmed; the notice stays at {0} and is never re-sent automatically' -f $path)
+    }
+    return $outcome
+}
+
 function Invoke-TrackingTick {
     <#
       One idempotent scheduling tick for one request (or all of them).
@@ -2223,6 +2576,73 @@ function Invoke-TrackingTick {
         Set-TrackedPath -Record $record -Path 'anchor.turnIndex' -Value $anchorIndex
         Set-TrackedPath -Record $record -Path 'anchor.turnHash' -Value (Get-TrackingTextHash ([string]$turns[$anchorIndex]))
 
+        # 3b. A page that answers our turn with an explicit limit card instead of
+        #     an answer. The classifier reads one answer only; this module then
+        #     refuses the card unless that answer is the one our turn owns.
+        $quotaConfig = Get-RelayField (Get-RelayField $target 'observe') 'quota'
+        $quotaResolution = $null
+        if ($null -ne $quotaConfig) {
+            $quotaSignal = Read-TrackingQuotaSignal -Orca $Orca -PageId $binding.pageId -QuotaConfig $quotaConfig
+            $quotaResolution = Resolve-TrackingQuota -Model $model -Signal $quotaSignal -AnchorTurnIndex $anchorIndex
+            Set-TrackedPath -Record $record -Path 'quota.present' -Value ([bool]$quotaResolution.present)
+            Set-TrackedPath -Record $record -Path 'quota.confirmed' -Value ([bool]$quotaResolution.confirmed)
+            Set-TrackedPath -Record $record -Path 'quota.kind' -Value ([string]$quotaResolution.kind)
+            Set-TrackedPath -Record $record -Path 'quota.model' -Value ([string]$quotaResolution.model)
+            Set-TrackedPath -Record $record -Path 'quota.resetIn' -Value ([string]$quotaResolution.resetIn)
+            Set-TrackedPath -Record $record -Path 'quota.scope' -Value ([string]$quotaResolution.scope)
+            $saved = $true
+            if ($quotaResolution.present) {
+                $quotaSeen = [int](Get-TrackedPath $record 'quota.seenTicks') + 1
+                Set-TrackedPath -Record $record -Path 'quota.seenTicks' -Value $quotaSeen
+                Set-TrackedPath -Record $record -Path 'quota.at' -Value $Now.ToString('o')
+                if ($quotaSeen -eq 1) {
+                    Add-TrackingEvent -Record $record -Code 'quota_card_seen' -Detail (("a limit card ({0}) was read in {1}" -f $quotaResolution.kind, $quotaResolution.scope)) -Now $Now
+                }
+            }
+            $quotaAction = [string](Get-RelayField $quotaConfig 'action')
+            if ($quotaResolution.present -and $quotaResolution.confirmed -and $quotaAction -eq 'send_rejected') {
+                # The page accepted the question and then refused to answer it.
+                # Waiting cannot change that, so the request is closed - evidence
+                # first, then the requester is told, then the automation goes.
+                Set-TrackingState -Record $record -State 'quota_blocked' -Detail (("the page answered this turn with an explicit limit card ({0})" -f $quotaResolution.kind)) -Now $Now
+                $result.state = 'quota_blocked'
+                $result.changed = $true
+                Set-TrackedPath -Record $record -Path 'collect.reason' -Value 'quota_card_in_answer'
+                $handback = Send-TrackedStatusNotice -Config $Config -Record $record -Quota $quotaResolution -Orca $Orca -StorePath $resolvedStore -Now $Now -Execute:$Execute
+                $result.delivery = $handback.method
+                $result.note = $handback.note
+                $actions.Add('status-handback')
+                $saved = $true
+                if ($Execute) {
+                    $automationId = [string](Get-TrackedPath $record 'automation.id')
+                    if ($automationId -and -not [bool](Get-TrackedPath $record 'automation.removalConfirmed')) {
+                        try {
+                            Save-TrackingStore -Path $resolvedStore -Store $store
+                            $removal = Remove-TrackingAutomation -Config $Config -Record $record -Orca $Orca
+                            Set-TrackedPath -Record $record -Path 'automation.removalAttempts' -Value ([int](Get-TrackedPath $record 'automation.removalAttempts') + 1)
+                            Set-TrackedPath -Record $record -Path 'automation.removalConfirmed' -Value ([bool]$removal.confirmed)
+                            Set-TrackedPath -Record $record -Path 'automation.removedAt' -Value $Now.ToString('o')
+                            Add-TrackingEvent -Record $record -Code 'automation_removed' -Detail $removal.note -Now $Now
+                            $result.note = $result.note + '; ' + $removal.note
+                        }
+                        catch {
+                            Add-TrackingEvent -Record $record -Code 'automation_removal_failed' -Detail $_.Exception.Message -Now $Now
+                            $result.note = $result.note + '; the temporary automation could not be removed and stays recorded for the next tick'
+                        }
+                        $actions.Add('remove-automation')
+                        $saved = $true
+                    }
+                }
+                else {
+                    $actions.Add('remove-automation')
+                }
+                [void](Complete-TrackingTick -Record $record -Before $before -Now $Now -Config $Config -Result $result)
+                $result.actions = @($actions.ToArray())
+                $results.Add([pscustomobject]$result)
+                continue
+            }
+        }
+
         # 4. Collect.
         $decision = if ($completionMode -eq 'native-summary') {
             Test-TrackingNativeSummary -Record $record -Model $model -AnchorTurnIndex $anchorIndex -ExpectedLists $expectedLists -SettleTicks $settleTicks
@@ -2240,6 +2660,19 @@ function Invoke-TrackingTick {
         if ($null -ne $model.streaming) { Set-TrackedPath -Record $record -Path 'collect.streaming' -Value $model.streaming }
         $saved = $true
         $result.note = 'waiting: ' + $decision.reason
+
+        if ($null -ne $quotaResolution -and $quotaResolution.present) {
+            # In `report` mode a limit card does not close anything: it replaces
+            # the waiting reason, so -Mode status says why the page is silent
+            # instead of "no marker answer" for the rest of the deadline.
+            Set-TrackedPath -Record $record -Path 'collect.reason' -Value 'quota_card_in_answer'
+            if ($quotaResolution.confirmed) {
+                $result.note = ("the page answered this turn with an explicit limit card ({0}); the request keeps waiting until its deadline, and nothing is resent" -f $quotaResolution.kind)
+            }
+            else {
+                $result.note = ("a limit card ({0}) was read but could not be tied to this request's turn ({1}); nothing is closed on it" -f $quotaResolution.kind, $quotaResolution.scope)
+            }
+        }
 
         $deadline = [datetime]::Parse([string](Get-RelayField $record 'lateGraceUntil'), [System.Globalization.CultureInfo]::InvariantCulture)
         if ($decision.complete) {
@@ -2497,6 +2930,15 @@ function Test-TrackingAdapterPreflight {
     if ([string]::IsNullOrWhiteSpace($completionMode)) { $completionMode = 'marker' }
     $degraded = @(Get-RelayField $diagnostics 'degraded' | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
 
+    # A configured limit card is measured here too, read-only: what the page says
+    # right now is the difference between "this destination does not match yet"
+    # and "this destination matches and the page is refusing turns today".
+    $quotaConfig = Get-RelayField $observe 'quota'
+    $quotaSignal = $null
+    if ($null -ne $quotaConfig) {
+        $quotaSignal = Read-TrackingQuotaSignal -Orca $Orca -PageId $binding.pageId -QuotaConfig $quotaConfig
+    }
+
     $warnings = New-Object System.Collections.Generic.List[string]
     if ($turns.Count -eq 0) {
         $warnings.Add('the page returned no user turns, so this destination''s read does not match it yet; nothing was typed by this preflight, so nothing was sent')
@@ -2516,16 +2958,35 @@ function Test-TrackingAdapterPreflight {
     if ($answers.Count -gt 0 -and $known.Count -lt $answers.Count) {
         $warnings.Add(('{0} of {1} answers were not paired to a user turn, so a multi-bubble reply cannot be joined back on this page yet' -f ($answers.Count - $known.Count), $answers.Count))
     }
+    if ($null -ne $quotaSignal -and $quotaSignal.present) {
+        $quotaFacts = New-Object System.Collections.Generic.List[string]
+        $quotaFacts.Add(("kind {0}" -f $(if ($quotaSignal.kind) { $quotaSignal.kind } else { 'unknown' })))
+        if ($quotaSignal.model) { $quotaFacts.Add(("model {0}" -f $quotaSignal.model)) }
+        if ($quotaSignal.resetIn) { $quotaFacts.Add(("resets in {0}" -f $quotaSignal.resetIn)) }
+        $quotaAction = [string](Get-RelayField $quotaConfig 'action')
+        $effect = if ($quotaAction -eq 'send_rejected') { 'a request started now would be closed as quota_blocked and answered with a status notice' } else { 'a request started now would keep waiting and report the card in -Mode status' }
+        $warnings.Add(('the newest answer on this page holds an explicit limit card ({0}): {1}' -f ($quotaFacts -join ', '), $effect))
+    }
+    elseif ($null -ne $quotaSignal) {
+        $warnings.Add(('the limit classifier was run and found no card in the newest answer ({0})' -f $(if ($quotaSignal.reason) { $quotaSignal.reason } else { 'no card' })))
+    }
 
     if ($turns.Count -eq 0 -and $answers.Count -eq 0) {
         throw (New-RelayFailure 'RLY444' ("the preflight read destination '{0}' and found neither user turns nor assistant messages; the page does not match this destination's read, and nothing was typed" -f $name))
     }
 
+    # A page-level refusal and a browser/transport failure are different things:
+    # a transport failure throws (RLY05x) and never reaches a verdict, while a page
+    # that reads fine but is refusing turns reads `page_limit` or `page_refusal`.
+    $verdict = 'ready'
+    if ($null -ne $quotaSignal -and $quotaSignal.present) { $verdict = 'page_limit' }
+    elseif (-not [string]::IsNullOrWhiteSpace($model.sendDetail)) { $verdict = 'page_refusal' }
+
     return [pscustomobject]@{
         destination      = $name
         adapter          = [string](Get-RelayField $observe 'adapter')
-        pageId           = $binding.pageId
         conversation     = $binding.fingerprint
+        verdict          = $verdict
         completionMode   = $completionMode
         expectedLists    = @(Get-RelayField $observe 'expectedLists')
         deadlineMs       = [int](Get-RelayField $Config 'deadlineMs')
@@ -2537,11 +2998,20 @@ function Test-TrackingAdapterPreflight {
         streaming        = $model.streaming
         sendStatus       = $model.sendStatus
         sendHint         = $model.sendDetail
+        quota            = $(if ($null -ne $quotaSignal) { [pscustomobject]@{
+                    configured = $true
+                    action     = [string](Get-RelayField $quotaConfig 'action')
+                    present    = [bool]$quotaSignal.present
+                    kind       = $quotaSignal.kind
+                    model      = $quotaSignal.model
+                    resetIn    = $quotaSignal.resetIn
+                    scope      = 'newest answer only: a request confirms its own turn'
+                } } else { $null })
         slots            = Get-RelayField $diagnostics 'slots'
         degraded         = @($degraded)
         warnings         = @($warnings.ToArray())
         readOnly         = $true
-        cannotProve      = 'that a send is accepted, that the question turn appears, or that an answer completes; each of those needs one live request'
+        cannotProve      = 'that a send is accepted, that the question turn appears, that an answer completes, or that a limit card belongs to a future request''s turn; each of those needs one live request'
     }
 }
 
@@ -2595,6 +3065,18 @@ function Get-TrackingStatus {
                 sendStatus  = [string](Get-TrackedPath $record 'send.status')
                 sendAttempts = [int](Get-TrackedPath $record 'send.attempts')
                 sendHint    = $sendDetail
+                # What the page's own limit card said, and whether this module
+                # could tie it to the request's own turn. `quotaScope` is the
+                # difference between "the page refused us" and "the page shows
+                # somebody's older card".
+                quotaPresent = [bool](Get-TrackedPath $record 'quota.present')
+                quotaConfirmed = [bool](Get-TrackedPath $record 'quota.confirmed')
+                quotaKind   = [string](Get-TrackedPath $record 'quota.kind')
+                quotaModel  = [string](Get-TrackedPath $record 'quota.model')
+                quotaResetIn = [string](Get-TrackedPath $record 'quota.resetIn')
+                quotaScope  = [string](Get-TrackedPath $record 'quota.scope')
+                statusPath  = [string](Get-TrackedPath $record 'replies.statusPath')
+                payload     = [string](Get-TrackedPath $record 'delivery.payload')
                 # Scheduled-run observability: when a tick last arrived, and
                 # whether the record has stopped moving.
                 tickCount   = [int](Get-RelayField $ticks 'count')
@@ -2637,7 +3119,7 @@ Test-TrackingLive, Test-TrackingTerminal, Add-TrackingEvent, Set-TrackingState,
 Get-TrackingTickSection, Get-TrackingLiveFingerprint, Get-TrackingScheduleMinutes, ConvertTo-TrackingTime, Test-TrackingStall, Complete-TrackingTick,
 Get-TrackingConversationFingerprint, Join-TrackingBlocks, ConvertTo-TrackingMessageText, ConvertTo-TrackingPageModel, Read-TrackingPageModel,
 Get-TrackingMarkerReport, Remove-TrackingMarker, Get-TrackingTextHash, New-TrackingRecord,
-Get-TrackingConfig, Get-TrackingAdapterNames, Get-TrackingAdapter, Resolve-TrackingTab, Test-TrackingCompletion, Test-TrackingNativeSummary, ConvertTo-TrackingComparableText, New-TrackingDeliveryPlan,
+Get-TrackingConfig, Get-TrackingAdapterNames, Get-TrackingAdapter, Get-TrackingQuotaClassifierNames, Get-TrackingQuotaClassifier, ConvertTo-TrackingQuotaSignal, ConvertTo-TrackingQuotaField, Read-TrackingQuotaSignal, Resolve-TrackingQuota, New-TrackingStatusNotice, Send-TrackedStatusNotice, Resolve-TrackingTab, Test-TrackingCompletion, Test-TrackingNativeSummary, ConvertTo-TrackingComparableText, New-TrackingDeliveryPlan,
 Format-TrackedCommandArg, Get-TrackingEntryCommand, Get-TrackingPrecheckCommand,
 Get-TrackingAutomationPlan, Read-TrackingAutomationId,
 Invoke-TrackingAutomationCreate, Remove-TrackingAutomation, Start-TrackedRequest, Invoke-TrackingTick,

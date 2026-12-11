@@ -129,6 +129,10 @@ function New-TrackedFake {
     #>
     param(
         [string[]]$Pages = @(),
+        # Reads of the shipped limit-card classifier come from their own queue:
+        # the classifier is a second `eval` in the same tick, and a test that
+        # cares about the card must be able to answer both reads separately.
+        [string[]]$QuotaPages = @(),
         [string]$TabsFixture = 'tabs-one.json',
         [string]$VerifyFixture = 'verify-empty.json',
         [string[]]$Automations = @(),
@@ -144,6 +148,8 @@ function New-TrackedFake {
         calls              = New-Object System.Collections.Generic.List[object]
         pages              = @($Pages)
         pageIndex          = 0
+        quotaPages         = @($QuotaPages)
+        quotaIndex         = 0
         tabs               = Get-FixtureText $TabsFixture
         verify             = Get-FixtureText $VerifyFixture
         snapshot           = Get-FixtureText 'snapshot-dot.json'
@@ -184,6 +190,14 @@ function New-TrackedFake {
             '^snapshot' { $state.snapshot; break }
             '^get ' { $state.verify; break }
             '^eval ' {
+                # The classifier is identifiable by its own source, which is what
+                # the module substitutes a selector into.
+                if ($line.Contains('namesThirdPartyLimit')) {
+                    $quota = if ($state.quotaPages.Count -eq 0) { '{"present":false,"reason":"no_card_in_newest_answer"}' } else { $state.quotaPages[[Math]::Min($state.quotaIndex, $state.quotaPages.Count - 1)] }
+                    $state.quotaIndex++
+                    ([ordered]@{ ok = $true; result = [ordered]@{ result = $quota } } | ConvertTo-Json -Depth 8 -Compress)
+                    break
+                }
                 $page = if ($state.pages.Count -eq 0) { '{"turns":[],"answers":[]}' } else { $state.pages[[Math]::Min($state.pageIndex, $state.pages.Count - 1)] }
                 $state.pageIndex++
                 ([ordered]@{ ok = $true; result = [ordered]@{ result = $page } } | ConvertTo-Json -Depth 8 -Compress)
@@ -2263,6 +2277,191 @@ Test-Case 'handback: a long multi-bubble reply, its size and its origin stay rea
     Assert-Contains ($reply.argv -join ' ') 'msg-synthetic-1' 'the answer went back to its own requester'
     Assert-Contains ($reply.argv -join ' ') '--body-file' 'a long reply travels by file, never inline'
     Assert-Equal $record.replies.answerPath $reply.argv[[array]::IndexOf($reply.argv, '--body-file') + 1]
+}
+
+# ------------------------------------- a page's own limit card (quota) -----
+
+function New-AgyConfigPath {
+    param([string]$StorePath, [string]$Action = 'send_rejected', [scriptblock]$ExtraMutation)
+    $quotaAction = $Action
+    $extra = $ExtraMutation
+    return (New-TrackedConfigPath -Fixture 'tracked-config-agy.json' -StorePath $StorePath -Mutate {
+            param($doc)
+            $doc.targets.AGY.observe.quota | Add-Member -NotePropertyName 'action' -NotePropertyValue $quotaAction -Force
+            if ($extra) { & $extra $doc }
+        })
+}
+
+function New-AgyStartedRequest {
+    param([string]$StorePath, [string]$Action = 'send_rejected', [scriptblock]$ExtraMutation)
+    $cfgPath = New-AgyConfigPath -StorePath $StorePath -Action $Action -ExtraMutation $ExtraMutation
+    $cfg = Get-TrackingConfig -Path $cfgPath
+    $fake = New-TrackedFake -TabsFixture 'tabs-agy.json' `
+        -Pages @((Get-FixtureText 'agy-page-model.json')) `
+        -QuotaPages @((Get-FixtureText 'agy-quota-signal.json'))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $StorePath -Send -Destination 'AGY'
+    [void](Start-TrackedRequest @trackArgs)
+    return [pscustomobject]@{ config = $cfg; fake = $fake; configPath = $cfgPath }
+}
+
+Test-Case 'config: a limit-card block needs a shipped classifier, a selector and a known action' {
+    $dir = New-TempDir
+    # No classifier at all.
+    [void](Assert-Fails {
+            Get-TrackingConfig -Path (New-TrackedConfigPath -Fixture 'tracked-config-agy.json' -StorePath $dir -Mutate {
+                    param($doc)
+                    $doc.targets.AGY.observe.quota.PSObject.Properties.Remove('classifier')
+                })
+        } 'RLY403')
+    # A classifier this repository does not ship.
+    [void](Assert-Fails { Get-TrackingConfig -Path (New-AgyConfigPath -StorePath $dir -ExtraMutation { param($doc) $doc.targets.AGY.observe.quota | Add-Member -NotePropertyName 'classifier' -NotePropertyValue 'made-up-card' -Force }) } 'RLY403')
+    # No selector: the classifier never scans the page on its own.
+    [void](Assert-Fails { Get-TrackingConfig -Path (New-AgyConfigPath -StorePath $dir -ExtraMutation { param($doc) $doc.targets.AGY.observe.quota.PSObject.Properties.Remove('answerSelector') }) } 'RLY403')
+    # An action that is neither report nor send_rejected.
+    [void](Assert-Fails { Get-TrackingConfig -Path (New-AgyConfigPath -StorePath $dir -Action 'block-everything') } 'RLY403')
+    # An unknown key inside the block is refused, never ignored.
+    [void](Assert-Fails { Get-TrackingConfig -Path (New-AgyConfigPath -StorePath $dir -ExtraMutation { param($doc) $doc.targets.AGY.observe.quota | Add-Member -NotePropertyName 'scanWholePage' -NotePropertyValue $true -Force }) } 'RLY115')
+
+    $cfg = Get-TrackingConfig -Path (New-AgyConfigPath -StorePath $dir)
+    $target = @($cfg.targets | Where-Object { $_.name -eq 'AGY' })[0]
+    Assert-Equal 'send_rejected' $target.observe.quota.action
+    Assert-Equal 'agy-quota-card' $target.observe.quota.classifier
+    Assert-Equal 'div.answer' $target.observe.quota.answerSelector
+}
+
+Test-Case 'quota: a card in our own turn is reported, and report mode keeps waiting' {
+    $dir = New-TempDir
+    $started = New-AgyStartedRequest -StorePath $dir -Action 'report'
+    $tick = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $started.fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'sent' $tick.state 'report mode never closes a request'
+    Assert-Contains $tick.note 'limit card'
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-True $record.quota.present 'present'
+    Assert-True $record.quota.confirmed 'confirmed: the card is in this request''s answer'
+    Assert-Equal 'own_turn' $record.quota.scope
+    Assert-Equal 'third_party_usage_limit' $record.quota.kind
+    Assert-Equal '3 hours' $record.quota.resetIn
+    Assert-Equal 'synthetic-model-one' $record.quota.model
+    Assert-Equal 'quota_card_in_answer' $record.collect.reason 'the waiting reason names the limit'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count 'a reported card posts nothing'
+    Assert-Equal 1 (Get-TrackedCalls 'fill ').Count 'and never types again'
+    $status = @(Get-TrackingStatus -Config $started.config -StorePath $dir)[0]
+    Assert-True $status.quotaPresent
+    Assert-Equal 'quota_reported' $status.stallReason 'the verdict names the limit, not silence'
+}
+
+Test-Case 'quota: a confirmed card closes the request and hands a status notice to its own origin' {
+    $dir = New-TempDir
+    $started = New-AgyStartedRequest -StorePath $dir -Action 'send_rejected'
+
+    # Give the request an automation, so its removal in the same tick is visible.
+    $automationId = 'aaaaaaaa-0000-4000-8000-0000000000a1'
+    [void](Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{ 'automation.id' = $automationId })
+    $script:Tracked.automations = @($automationId)
+    $script:Tracked.automationNames[$automationId] = 'relay'
+    $script:Tracked.probeStorePath = $dir
+    $script:Tracked.probeRequestId = 'req-synthetic-1'
+
+    $tick = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $started.fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'quota_blocked' $tick.state
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 'status' $record.delivery.payload 'a status notice, not an answer'
+    Assert-True $record.delivery.confirmed 'the handback was confirmed'
+    Assert-Equal '' $record.replies.answerPath 'the notice never becomes the answer'
+    Assert-True (Test-Path -LiteralPath $record.replies.statusPath) 'the notice is on disk'
+    $notice = [System.IO.File]::ReadAllText($record.replies.statusPath)
+    Assert-Contains $notice 'third_party_usage_limit'
+    Assert-Contains $notice 'resets in 3 hours'
+    Assert-Contains $notice 'Nothing was resent'
+    Assert-False ($notice.Contains('Synthetic question')) 'the notice never quotes the question'
+    $reply = Get-TrackedCalls 'orchestration reply'
+    Assert-Equal 1 $reply.Count 'exactly one handback'
+    Assert-Equal $record.replies.statusPath $reply[0].argv[[array]::IndexOf($reply[0].argv, '--body-file') + 1]
+    Assert-Contains ($reply[0].argv -join ' ') 'msg-synthetic-1' 'it goes to this request''s own origin'
+    Assert-Equal 0 @($script:Tracked.automations).Count 'the automation goes in the same tick'
+    Assert-Equal 'quota_blocked' $script:Tracked.stateAtRemoval 'the outcome is on disk before the removal'
+    Assert-True $script:Tracked.confirmedAtRemoval 'and the handback was already confirmed'
+}
+
+Test-Case 'quota: a card that cannot be tied to our own turn never closes anything' {
+    $dir = New-TempDir
+    $started = New-AgyStartedRequest -StorePath $dir -Action 'send_rejected'
+    # The page pairs neither answer with a user turn, so the card could belong to
+    # anyone. Nothing may be closed on that.
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @('an answer the page cannot place'))
+    $script:Tracked.pageIndex = 0
+    $script:Tracked.quotaIndex = 0
+    $tick = @(Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $started.fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))[0]
+    Assert-Equal 'sent' $tick.state 'an unplaceable card never closes a live request'
+    Assert-Contains $tick.note 'could not be tied'
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-True $record.quota.present 'the card is still recorded'
+    Assert-False $record.quota.confirmed
+    Assert-Equal 'unconfirmed' $record.quota.scope
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count
+}
+
+Test-Case 'quota: nothing is resent, no other destination is tried, no scheduler is built' {
+    $dir = New-TempDir
+    $started = New-AgyStartedRequest -StorePath $dir -Action 'send_rejected'
+    [void](Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $started.fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))
+    Assert-Equal 1 (Get-TrackedCalls 'fill ').Count 'one fill, ever'
+    Assert-Equal 1 (Get-TrackedCalls 'keypress').Count 'one submit, ever'
+    Assert-Equal 0 (Get-TrackedCalls 'automations create').Count 'a refused turn needs no scheduler'
+    foreach ($call in $script:Tracked.calls) {
+        $line = $call.argv -join ' '
+        if ($line -match '^(fill|keypress|click|eval)') {
+            Assert-Contains $line '44444444-4444-4444-8444-444444444444' ("only the bound page is touched: $line")
+        }
+    }
+}
+
+Test-Case 'quota: the shipped classifier is substituted, never left as a token' {
+    $dir = New-TempDir
+    $started = New-AgyStartedRequest -StorePath $dir -Action 'report'
+    [void](Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $started.fake -Now ([datetime]'2031-01-01T00:01:00Z'))
+    $eval = @(Get-TrackedCalls 'eval ' | Where-Object { ($_.argv -join ' ').Contains('namesThirdPartyLimit') })
+    Assert-Equal 1 $eval.Count 'the classifier is one read'
+    $expression = $eval[0].argv[[array]::IndexOf($eval[0].argv, '--expression') + 1]
+    Assert-Contains $expression '"div.answer"' 'the configured selector is written in'
+    Assert-False ($expression.Contains('__ANSWER_SELECTOR__')) 'no token survives'
+}
+
+Test-Case 'quota: a closed request frees the conversation for the next question' {
+    # The operator's whole recovery path is "ask again once the limit clears", so
+    # a quota_blocked request must stop owning its conversation.
+    $dir = New-TempDir
+    $started = New-AgyStartedRequest -StorePath $dir -Action 'send_rejected'
+    [void](Invoke-TrackingTick -Config $started.config -RequestId 'req-synthetic-1' -StorePath $dir -Orca $started.fake -Execute -Now ([datetime]'2031-01-01T00:01:00Z'))
+    $closed = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 'quota_blocked' $closed.state
+    $store = Read-TrackingStore -Path $dir
+    Assert-Equal 0 @(Find-TrackingOutstanding -Store $store -Fingerprint $closed.conversationFingerprint).Count 'nothing outstanding is left behind'
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText))
+    $script:Tracked.pageIndex = 0
+    $again = New-StartArguments -Config $started.config -Orca $started.fake -StorePath $dir -Send -Destination 'AGY'
+    $again.RequestId = 'req-synthetic-2'
+    $second = Start-TrackedRequest @again
+    Assert-Equal 'sent' $second.state 'a second question is accepted in the same conversation'
+}
+
+Test-Case 'classifier: its own behaviour test passes against a stand-in DOM' {
+    $template = Join-Path $repoRoot 'templates/agy-quota.read.js'
+    $test = Join-Path $repoRoot 'tests/agy-quota.test.js'
+    Assert-True (Test-Path -LiteralPath $template) 'the classifier ships'
+    Assert-True (Test-Path -LiteralPath $test) 'the classifier has its own test'
+    $source = [System.IO.File]::ReadAllText($template)
+    foreach ($token in @('document.cookie', 'localStorage', 'sessionStorage', 'WebSocket', 'XMLHttpRequest', 'fetch(')) {
+        Assert-False ($source.Contains($token)) ("the classifier must not reference $token")
+    }
+    $node = Get-Command node -ErrorAction SilentlyContinue
+    if ($null -eq $node) {
+        Write-Host 'SKIP  classifier: node is not installed here, so the card rule was not exercised' -ForegroundColor Yellow
+        return
+    }
+    $output = & node $test 2>&1
+    Assert-Equal 0 $LASTEXITCODE ("node tests/agy-quota.test.js failed: " + ($output -join ' '))
+    Assert-Contains ($output -join "`n") 'passed'
 }
 
 # ---------------------------------------------- the Gemini DOM adapter -----

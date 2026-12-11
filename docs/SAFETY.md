@@ -27,6 +27,8 @@ names rather than something the relay is free to choose.
 | 16 | Observability never acts | the tick heartbeat and its stall verdict only record and report: no stall path delivers, closes, resends or removes anything, and the deadline still decides |
 | 17 | A preflight types nothing | `-Mode preflight` binds the tab and runs one read expression; it issues no `fill`, `keypress`, `click`, `automations` or reply call, and it never touches the local store |
 | 18 | A shipped page read is public DOM knowledge | `templates/gemini-dom.read.js` names element names, `data-test-id` values, aria labels and a URL shape only; it reads no cookie, token, storage key, websocket or internal API |
+| 19 | A status notice is never an answer | a `quota_blocked` request hands back `replies/<id>.status.txt` and marks `delivery.payload = status`; the answer file stays empty, and `-Mode status` prints `notified=` instead of `delivered=` |
+| 20 | A limit card cannot close a request on its own | the shipped classifier reads one answer only, and `Resolve-TrackingQuota` accepts it only when that answer belongs to this request's own anchored turn; an unplaceable or other-turn card is recorded as unconfirmed and closes nothing |
 
 ## What the bot must never do
 
@@ -61,6 +63,9 @@ Stop and report transport status only when any of these is true:
   an adapter and a `readExpression`;
 - the read-only preflight finds neither user turns nor assistant messages on the
   bound page;
+- the page answers this request's own turn with a confirmed limit card and the
+  destination asked for `send_rejected`: the request closes as `quota_blocked`
+  with a status notice handed back, and never retries.
 - the reply destination cannot be determined, or `-Source orchestration` was
   used without `-MessageId`.
 
@@ -120,7 +125,7 @@ Codes used only by the opt-in tracked trial (`Relay-Tracked.ps1`):
 | `RLY400` | 2 | the config has no `tracking` block, so it is a raw config |
 | `RLY401` | 2 | a bad tracking setting: unknown key, unusable marker prefix, or an instruction without `{marker}` |
 | `RLY402` | 2 | a destination has no `observe.readExpression` |
-| `RLY403` | 2 | `observe.adapter` names an adapter this repository does not ship, or a destination sets both `observe.adapter` and `observe.readExpression` |
+| `RLY403` | 2 | an `observe` setting is refused: an adapter or limit-card classifier this repository does not ship, both `observe.adapter` and `observe.readExpression`, a `observe.quota` block without an `answerSelector` or with an unknown action |
 | `RLY420` | 2 | the tab URL does not match `observe.conversationRegex`, or the capture group is unusable |
 | `RLY421` | 2 | this conversation already has a live tracked request; the outstanding one is named |
 | `RLY422` | 2 | no tracked request with that id, or a mode that needs one |
@@ -137,6 +142,7 @@ Codes used only by the opt-in tracked trial (`Relay-Tracked.ps1`):
 | `RLY442` | 2 | the temporary automation was created but its id could not be read; remove it by hand |
 | `RLY443` | 2 | a value that has to go into a generated command line contains a double quote and cannot be embedded safely |
 | `RLY444` | 2 | the read-only preflight found neither user turns nor assistant messages: the page does not match that destination's read; nothing was typed |
+| `RLY445` | 2 | the limit-card classifier did not return the expected object: refused, nothing recorded and nothing closed |
 
 ## Data hygiene for anyone sharing this repo
 

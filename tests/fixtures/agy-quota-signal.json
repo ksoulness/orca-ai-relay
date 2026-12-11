@@ -1,0 +1,10 @@
+{
+  "present": true,
+  "kind": "third_party_usage_limit",
+  "model": "synthetic-model-one",
+  "resetIn": "3 hours",
+  "index": 1,
+  "answers": 2,
+  "scope": "newest_answer",
+  "reason": ""
+}

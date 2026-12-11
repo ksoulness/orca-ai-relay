@@ -169,8 +169,11 @@ try {
             else {
                 if ($result.Count -eq 0) { Write-Output 'no tracked requests in the local store' }
                 foreach ($item in $result) {
-                    Write-Output ("{0}  {1}  {2}  origin={3}  delivered={4}  automation={5}  reason={6}  lateReads={7}" -f `
-                        $item.requestId, $item.state, $item.destination, $item.origin, $item.delivered,
+                    # A status notice is not an answer: the word says which one was
+                    # handed back, so a refusal can never read as a delivery.
+                    $handedBack = if ($item.payload -eq 'status') { 'notified' } else { 'delivered' }
+                    Write-Output ("{0}  {1}  {2}  origin={3}  {4}={5}  automation={6}  reason={7}  lateReads={8}" -f `
+                        $item.requestId, $item.state, $item.destination, $item.origin, $handedBack, $item.delivered,
                         $(if ($item.automation) { $item.automation } else { '-' }), $item.reason, $item.lateReads)
                     # What the scheduled runs did, what the one send attempt said,
                     # and what was handed back: three facts an operator otherwise
@@ -189,6 +192,17 @@ try {
                             $item.answerChars, $item.segments, $item.deliveryMethod,
                             $(if ($item.originMessageId) { $item.originMessageId } else { '-' }))
                     }
+                    if ($item.quotaPresent) {
+                        $quotaFacts = New-Object System.Collections.Generic.List[string]
+                        $quotaFacts.Add(("kind={0}" -f $(if ($item.quotaKind) { $item.quotaKind } else { 'unknown' })))
+                        if ($item.quotaModel) { $quotaFacts.Add(("model={0}" -f $item.quotaModel)) }
+                        if ($item.quotaResetIn) { $quotaFacts.Add(("resets in={0}" -f $item.quotaResetIn)) }
+                        $quotaFacts.Add(("scope={0}" -f $(if ($item.quotaScope) { $item.quotaScope } else { 'unknown' })))
+                        Write-Output ("    page limit: {0}" -f ($quotaFacts -join '  '))
+                    }
+                    if ($item.statusPath) {
+                        Write-Output ("    status notice handed back ({0}): {1}" -f $item.payload, $item.statusPath)
+                    }
                     if ($item.deliveryUncertain) {
                         Write-Output ("    handback unconfirmed; the answer file is kept at {0} and is never re-sent automatically" -f $item.answerPath)
                     }
@@ -206,14 +220,21 @@ try {
             }
             else {
                 Write-Output ("destination:   {0}  (adapter: {1})" -f $result.destination, $(if ($result.adapter) { $result.adapter } else { 'none, hand-written readExpression' }))
-                Write-Output ("tab:           {0}" -f $result.pageId)
                 Write-Output ("conversation:  {0}  (a hash; the URL itself is never printed or stored)" -f $result.conversation)
+                Write-Output ("verdict:       {0}  (a transport failure is an error, not a verdict)" -f $result.verdict)
                 Write-Output ("read:          turns={0} answers={1} pairedAnswers={2}  completion={3}  pageSignal={4}" -f `
                     $result.turns, $result.answers, $result.pairedAnswers, $result.completionMode, $result.hasSignal)
                 Write-Output ("page now says: complete={0} streaming={1} send={2}" -f `
                     $(if ($null -eq $result.complete) { 'unknown' } else { $result.complete }),
                     $(if ($null -eq $result.streaming) { 'unknown' } else { $result.streaming }),
                     $result.sendStatus)
+                if ($null -ne $result.quota) {
+                    Write-Output ("limit card:    configured ({0}); present={1} kind={2} model={3} resets in={4}" -f `
+                        $result.quota.action, $result.quota.present,
+                        $(if ($result.quota.kind) { $result.quota.kind } else { '-' }),
+                        $(if ($result.quota.model) { $result.quota.model } else { '-' }),
+                        $(if ($result.quota.resetIn) { $result.quota.resetIn } else { '-' }))
+                }
                 if ($result.warnings.Count -gt 0) {
                     foreach ($warning in $result.warnings) { Write-Output ("warning:       " + $warning) }
                 }

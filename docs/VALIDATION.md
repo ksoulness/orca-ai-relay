@@ -490,12 +490,15 @@ How it was verified, on this machine, PowerShell 7.7.1:
 
 | check | result |
 | --- | --- |
-| `pwsh -NoProfile -File tests/Run-Tracked-Tests.ps1` | 124 passed, 0 failed (was 111; the 13 new cases are the heartbeat, the three stall reasons, the once-per-episode report, the send verdicts, the 40k-character three-bubble handback, the adapter config shape, the preflight's read-only guarantees, its empty-page refusal, and the adapter's own hygiene checks) |
+| `pwsh -NoProfile -File tests/Run-Tracked-Tests.ps1` | 132 passed, 0 failed (was 111 before this pass; the new cases are the heartbeat, the three stall reasons, the once-per-episode report, the send verdicts, the 40k-character three-bubble handback, the adapter config shape, the preflight's read-only guarantees, its empty-page refusal, the adapter's hygiene checks, and eight limit-card cases) |
 | `pwsh -NoProfile -File tests/Run-Tests.ps1` | 58 passed, 0 failed (the raw path is untouched) |
 | `node tests/gemini-dom.test.js` | 17 passed, 0 failed (turns/answers pairing, reasoning exclusion, the completion signal's three states, off-screen line rebuilding, tier degradation, the send hint, and that the adapter reads no cookie, storage, websocket or internal API) |
+| `node tests/agy-quota.test.js` | 11 passed, 0 failed (a card in the newest answer; an older card invisible; prose that mentions a limit; a card without the error label; the right words with no card role; an answer-length blob; no answer container; an unsubstituted selector; banner corroboration only after a match; no card text returned; DOM-only hygiene) |
 | `node tests/gemini-dom.test.js` equivalence case | the adapter's line-boundary rule returns exactly what `templates/page-text.js` returns on the same stand-in DOM, so the duplicated rule cannot drift unnoticed |
 | preflight guard | the fake-invoker preflight issues no `fill`, `keypress`, `click`, `automations` or reply call, and creates no `state.json` |
 | stall guard | a 5-tick silent run leaves the record `sent`, delivers nothing and logs exactly one `tick_stalled` event |
+| limit-card guard | a confirmed card in report mode leaves the record `sent` with `collect.reason = quota_card_in_answer` and posts nothing; in `send_rejected` mode it closes as `quota_blocked`, hands one status notice to the same origin, keeps the answer file empty, records `delivery.payload = status`, and removes the automation in the same tick with the outcome already on disk |
+| limit-card scope guard | an unplaceable card records `quota.scope = unconfirmed` and closes nothing; the classifier is invoked exactly once per tick and its substituted selector contains no surviving `__ANSWER_SELECTOR__` token |
 
 What this pass did **not** do, and does not claim: it did not run the Gemini
 adapter against a live page with a new question. The selectors are tiered, they
@@ -503,6 +506,11 @@ are exercised against a stand-in DOM, and `-Mode preflight` measures them on a
 real page read-only — but the `streaming`/`complete` pair and the user-turn
 selector stay unmeasured until an operator runs the preflight and then one short
 live question.
+
+The limit-card rules come from a live observation reported by the coordinator —
+a card in the newest assistant turn, after a confirmed unique send, with no model
+answer and ticks that kept reading "no answer" — and not from a page this pass
+opened. This pass read, sent and created nothing on that tab.
 
 ## Provenance
 

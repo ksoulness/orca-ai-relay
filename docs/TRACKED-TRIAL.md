@@ -156,6 +156,7 @@ the answer.
 | `delivered` | handback confirmed (or recorded as unconfirmed) | removes the temporary automation |
 | `timed_out` | deadline and late grace both passed | removes the temporary automation |
 | `send_rejected` | the page reported quota, disabled or ambiguous send | removes the temporary automation, never resends |
+| `quota_blocked` | the page accepted the question and then answered that turn with an explicit limit card | hands a status notice back, then removes the temporary automation; never resends |
 | `uncertain_dispatch` | the send could not be proven | removes the temporary automation, never resends |
 | `manual_intervention` | the marker turn was edited or deleted by hand | closes without delivering |
 | `superseded` | a later user turn appeared after ours | closes without delivering |
@@ -342,6 +343,12 @@ cannot be described by role and name at all:
 | `composer.selector` | the message box as a whole CSS/`xpath=` selector, for a page whose composer has no accessible role or name (a bare `contenteditable` div). It wins over `roleRegex`/`nameRegex`, and the snapshot is skipped for that destination. |
 | `send.selector` | the send button as a whole CSS/`xpath=` selector, for a page that sends only through a button. It is clicked instead of pressing `send.key`. |
 
+And one destination can opt into reading the page's own limit card:
+
+| key | meaning |
+| --- | --- |
+| `observe.quota` | `{ classifier, answerSelector, bannerSelector?, action? }`: a shipped, turn-scoped limit-card classifier. Without it nothing about a limit is ever read; see [A page that answers with a limit card](#a-page-that-answers-with-a-limit-card-instead-of-an-answer). |
+
 ### Reading text a page has scrolled away from
 
 A virtualised page renders only what is on screen: an off-screen message keeps
@@ -454,6 +461,12 @@ passes (`timed_out`). None of those resend, none fall back, and each is reported
 in `-Mode status`. Wiring a real signal is a one-line change to
 `observe.readExpression` once a limit state can actually be observed on the page.
 
+That still holds for a wording match. It no longer holds for a **structural,
+turn-scoped** card: a page measured later answers a refused turn with an explicit
+limit card of its own, and `observe.quota` now ships a classifier for exactly that
+shape, with the module itself confirming the card belongs to our own turn. See
+[A page that answers with a limit card](#a-page-that-answers-with-a-limit-card-instead-of-an-answer).
+
 ## Commands
 
 ```powershell
@@ -513,6 +526,11 @@ Either way the record says `verifiable: false`.
 | runs keep arriving and the page never changes | `-Mode status` reports `no_progress` with the streak; the deadline still decides, exactly as before |
 | a destination names an adapter this repository does not ship, or names both an adapter and a `readExpression` | `RLY403`: refused, never merged and never guessed |
 | the preflight finds neither user turns nor assistant messages | `RLY444`: the page does not match that destination's read; nothing was typed |
+| a destination's `observe.quota` names an unknown classifier, gives no `answerSelector`, or asks for an unknown action | `RLY403`: refused at load time, before any request exists |
+| the limit classifier returns text that is not the expected object | `RLY445`: refused; the tick reports it and writes nothing |
+| the page answers our turn with a confirmed limit card, `action: send_rejected` | `quota_blocked`: a status notice is handed back to the same origin, then the automation is removed; no resend, no fallback, no later recovery read |
+| a limit card is seen but cannot be tied to our own turn | recorded as `unconfirmed`; nothing is closed and the request keeps waiting |
+| the page shows an older card from another turn | never read at all: the classifier reads only the newest answer |
 | the store cannot be read | `RLY425`: refused; `state.json.bak` beside it is the last good copy |
 | the temporary automation cannot be removed | recorded, retried on the next tick, and the precheck makes it inert |
 | the page virtualises and an off-screen turn reads back empty | read `textContent` as the fallback, as above; with `innerText` alone a live request is closed as `manual_intervention` |
@@ -626,6 +644,106 @@ blind retry" becomes something a reader can check rather than believe: one
 attempt, one verdict, and an answer file that was kept when the handback itself
 failed (`deliveryUncertain`, with its path printed, never re-sent automatically).
 
+## A page that answers with a limit card instead of an answer
+
+This one was found the hard way, live. A confirmed unique send, then instead of
+an answer the newest assistant turn held an explicit limit card — a `div` with
+`role="button"`, no `data-testid` and no class hint, whose own text began with
+`Error`, named a narrow third-party usage limit, and stated when it resets. The
+temporary automation then ran its ticks as designed: each exited 0, each read
+the page, each saw "no marker answer", and the request sat there until a human
+abandoned it and removed the automation by hand. Nothing was wrong with the
+schedule; the trial simply had no way to notice that the page had already
+answered, in the only way it was going to.
+
+The same page still shows older cards from earlier turns, and an ordinary answer
+may mention a limit in passing. That is why the earlier decision to ship **no**
+wording-based quota detector stands, and why this is not a reversal of it: what
+is shipped now is narrow, structural and **turn-scoped**, and three conditions
+have to hold at once.
+
+1. **The card must be structurally one.** Inside one answer container, an element
+   with `role="button"` (or `alert`/`alertdialog`) whose own text starts with the
+   page's error label, is card-sized, and carries the limit wording *and* the
+   exhaustion word. Ordinary prose is never a candidate: it has no such element.
+2. **Only the newest answer is read.** The classifier names one selector — the
+   operator's own, because only the operator can say how that page exposes one
+   assistant answer — and reads exactly the last element it matches. An older
+   card is never seen, because it is never read. `tests/agy-quota.test.js` pins
+   that down with a page holding both: an old card and a clean newest answer
+   report no card at all.
+3. **The module then decides whose turn it is.** The classifier says which answer
+   the card sits in; the tick compares that answer with the `answerTurns` pairing
+   the multi-bubble join already relies on, and accepts the card only when that
+   answer belongs to this request's anchored user turn. Anything else is recorded
+   as `unconfirmed` (or `another_turn`) and can never close a request.
+
+Configuration is opt-in per destination, and it is refused rather than guessed:
+
+```json
+{
+  "AGY": {
+    "urlPrefix": "https://agy.example/chat/",
+    "composer": { "selector": "div.prompt-box textarea" },
+    "reply":    { "expression": "..." },
+    "observe": {
+      "readExpression": "...",
+      "quota": {
+        "classifier": "agy-quota-card",
+        "answerSelector": "div.answer",
+        "bannerSelector": "div.limit-banner",
+        "action": "send_rejected"
+      }
+    }
+  }
+}
+```
+
+| key | meaning |
+| --- | --- |
+| `classifier` | a shipped classifier; this repository ships `agy-quota-card`, and any other name is refused (`RLY403`) |
+| `answerSelector` | **required**: the CSS selector of one assistant answer bubble on that page. The classifier reads only the newest match; without a selector it refuses to run rather than scan the conversation |
+| `bannerSelector` | optional: a page-level banner, consulted **only** after a card matched inside our own answer, and only to fill in a model or a reset window the card left out |
+| `action` | `report` (default) or `send_rejected` |
+
+`report` records what the page said, replaces the waiting reason with
+`quota_card_in_answer`, and lets the request run to its deadline exactly as
+before. `send_rejected` closes the request as `quota_blocked`, and only when the
+card was confirmed to be in our own turn.
+
+Both capture what the page chose to state, and never its text: `quota.kind`,
+`quota.model`, `quota.resetIn`, `quota.scope`, `quota.at`, `quota.seenTicks`. The
+model and the reset window are length-capped and dropped entirely if they look
+like an address or a link, so a captured field can never smuggle page content
+into the store.
+
+### The status notice: an answer that says there is no answer
+
+A request closed as `quota_blocked` will never produce an answer, so leaving the
+requester in silence is the wrong outcome even though it is the safe one. Before
+the automation is removed — a removal that also deletes the run history — the
+tick hands a **status notice** back to the same origin, by the same reply call an
+answer would use:
+
+```text
+Relay status for request <id> on <destination>: no answer was produced.
+The page answered this request's question with an explicit limit instead of an answer (third_party_usage_limit).
+The page named the model in effect: <model>.
+It said the limit resets in <window>.
+Nothing was resent, no other destination was tried, and no automated retry is scheduled.
+The request is closed. Ask again once the limit has cleared, as a new request.
+```
+
+It is deliberately not an answer, and the record says so in three places: the
+notice lives in `replies/<id>.status.txt` and never in the answer file,
+`delivery.payload` is `status`, and `-Mode status` prints `notified=` instead of
+`delivered=`. A failed handback is `uncertain` and is never re-sent
+automatically, exactly like a failed answer handback.
+
+There is no `-Late` recovery read for `quota_blocked`, and that is on purpose:
+the constraint is on the turn the page refused, not on the clock, so there is no
+later read that could find an answer for it.
+
 ## The opt-in Gemini DOM adapter, and the read-only preflight
 
 One destination can name a shipped page read instead of pasting its own:
@@ -682,8 +800,22 @@ The preflight binds the tab, runs that destination's own read expression once an
 reports what came back: turn and answer counts, how many answers could be paired
 with a user turn, whether the page exposes a completion signal, the current
 `complete`/`streaming`/`send` reading, the selector slots that matched, and a
-warning line for every degraded tier. It prints a hashed conversation
-fingerprint, never the URL.
+warning line for every degraded tier. When a limit card is configured it runs that
+read too, and says whether the newest answer currently holds one. It prints a
+hashed conversation fingerprint and counts — never a page id, a URL or any
+message text.
+
+It also states a **verdict**, which is the difference between a page that is
+broken and a page that is refusing turns today:
+
+| verdict | meaning |
+| --- | --- |
+| `ready` | the read matches and the page is not refusing anything |
+| `page_limit` | the read matches and the newest answer holds an explicit limit card |
+| `page_refusal` | the read matches and the page shows a structural refusal hint (`send.detail`) |
+
+A browser or transport failure is never a verdict: it throws (`RLY05x`) and the
+preflight stops there.
 
 It types nothing, sends nothing, clicks nothing, creates nothing, removes nothing
 and does not touch the local store — nothing is written until a request exists.
@@ -899,14 +1031,16 @@ that produced it.)*
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-124 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
+132 cases in `tests/Run-Tracked-Tests.ps1` (including the multi-bubble join, the
 block-to-line reconstruction, the native-summary completion path, the
 bare-selector composer, the store lock, the tick heartbeat and its three stall
 verdicts, the single-attempt send verdicts, a 40k-character three-bubble handback,
-and the Gemini adapter's config, preflight and read-only guarantees),
+the limit-card path in both of its modes, and the Gemini adapter's config,
+preflight and read-only guarantees),
 plus the raw suite, the data audit, the page-side boundary rule in
-`tests/page-text.test.js` and the adapter's own DOM test in
-`tests/gemini-dom.test.js`. Verified by reading the installed CLI (`orca 1.4.304`):
+`tests/page-text.test.js`, the adapter's own DOM test in
+`tests/gemini-dom.test.js`, and the limit-card classifier's own DOM test in
+`tests/agy-quota.test.js`. Verified by reading the installed CLI (`orca 1.4.304`):
 `orca automations create|edit|remove|list|show|trigger-options --help`, and
 `orca orchestration reply --help` (`--id`, `--body-file`, `--from`).
 
@@ -987,6 +1121,14 @@ automation id from that run appears in this repository.)
    are unmeasured until an operator runs the preflight and then one live request.
    Nothing in the adapter falls back to a guess if a tier misses: a page it
    cannot read reports `RLY444` at preflight, or simply never completes.
+8. The limit-card classifier against a live page. Its rules come from a measured
+   observation of one page (a card in the newest assistant turn, after a
+   confirmed send, with no model answer), and it is exercised against a stand-in
+   DOM in both directions — card present, and card absent with an older card
+   still on the page. What is still owed is one live pass where a real card is
+   read by a real tick: `-Mode preflight` will say `page_limit` while a card is
+   showing, which is the cheapest way to confirm the selectors before relying on
+   the terminal `send_rejected` action.
 
 ## A small, safe live trial
 

@@ -1,0 +1,246 @@
+// Behaviour test for templates/agy-quota.read.js: the turn-scoped limit card
+// read the tracked trial uses when a destination sets
+// `observe.quota.classifier: "agy-quota-card"`.
+//
+// Run: node tests/agy-quota.test.js     (the PowerShell suite calls this)
+//
+// No browser and no page: an element is a plain object with `tagName`,
+// `getAttribute`, `innerText`, `classList` and `querySelectorAll`, and the two
+// selector tokens in the shipped expression are substituted exactly the way the
+// module substitutes them. Everything the classifier decides is a pure function
+// of the DOM it is handed, which is what makes the falseness of a page-wide scan
+// testable.
+
+const fs = require('fs');
+const path = require('path');
+
+const CLASSIFIER_PATH = path.join(__dirname, '..', 'templates', 'agy-quota.read.js');
+const CLASSIFIER_SOURCE = fs.readFileSync(CLASSIFIER_PATH, 'utf8');
+
+// ------------------------------------------------------------ mini DOM ------
+
+function parseCompound(compound) {
+    const spec = { tag: null, classes: [], attributes: [] };
+    let rest = String(compound).trim();
+    const tagMatch = rest.match(/^[a-zA-Z][a-zA-Z0-9-]*/);
+    if (tagMatch) { spec.tag = tagMatch[0].toUpperCase(); rest = rest.slice(tagMatch[0].length); }
+    const classRegex = /\.([A-Za-z0-9_-]+)/g;
+    let classMatch;
+    while ((classMatch = classRegex.exec(rest)) !== null) { spec.classes.push(classMatch[1]); }
+    const attrRegex = /\[([A-Za-z0-9_:-]+)(?:([*^$]?=)"([^"]*)")?\]/g;
+    let attrMatch;
+    while ((attrMatch = attrRegex.exec(rest)) !== null) {
+        spec.attributes.push({ name: attrMatch[1], op: attrMatch[2] || null, value: attrMatch[3] === undefined ? null : attrMatch[3] });
+    }
+    return spec;
+}
+
+function matchesCompound(el, compound) {
+    const spec = parseCompound(compound);
+    if (spec.tag && String(el.tagName).toUpperCase() !== spec.tag) { return false; }
+    for (const name of spec.classes) { if (!el.classList.contains(name)) { return false; } }
+    for (const attribute of spec.attributes) {
+        const value = el.getAttribute(attribute.name);
+        if (value === null || value === undefined) { return false; }
+        if (attribute.op === '=' && String(value) !== attribute.value) { return false; }
+        if (attribute.op === '*=' && String(value).indexOf(attribute.value) < 0) { return false; }
+    }
+    return true;
+}
+
+function queryAll(root, selector) {
+    const wanted = String(selector).split(',').map(part => part.trim()).filter(part => part !== '');
+    const found = [];
+    const walk = el => {
+        for (const child of el.children) {
+            if (wanted.some(part => matchesCompound(child, part))) { found.push(child); }
+            walk(child);
+        }
+    };
+    walk(root);
+    return found;
+}
+
+function element(tag, options = {}, attributes = {}) {
+    const el = {
+        nodeType: 1,
+        tagName: String(tag).toUpperCase(),
+        childNodes: [],
+        parentElement: null,
+        innerText: options.innerText === undefined ? '' : options.innerText,
+        classes: options.classes || [],
+        _attributes: attributes,
+        classList: { contains(name) { return el.classes.indexOf(name) >= 0; } },
+        getAttribute(name) { return Object.prototype.hasOwnProperty.call(el._attributes, name) ? el._attributes[name] : null; },
+        querySelectorAll(selector) { return queryAll(el, selector); },
+        get children() { return el.childNodes.filter(child => child.nodeType === 1); },
+    };
+    return el;
+}
+
+function append(parent, ...children) {
+    for (const child of children) { child.parentElement = parent; parent.childNodes.push(child); }
+    return parent;
+}
+
+function makeDocument(roots) {
+    const html = element('html');
+    for (const root of roots) { append(html, root); }
+    return { querySelectorAll(selector) { return queryAll(html, selector); } };
+}
+
+// The module substitutes the two tokens with JSON string literals; do the same,
+// so the substitution contract itself is exercised.
+function expression(answerSelector, bannerSelector) {
+    return CLASSIFIER_SOURCE
+        .replace("'__ANSWER_SELECTOR__'", JSON.stringify(answerSelector === undefined ? '__ANSWER_SELECTOR__' : answerSelector))
+        .replace("'__BANNER_SELECTOR__'", JSON.stringify(bannerSelector === undefined ? '' : bannerSelector));
+}
+
+function readQuota(documentLike, answerSelector, bannerSelector) {
+    const run = new Function('document', 'return (' + expression(answerSelector, bannerSelector) + ');');
+    return JSON.parse(run(documentLike));
+}
+
+// --------------------------------------------------------- page shapes ------
+
+const CARD_TEXT = 'Error\nYou reached your 5-hour third-party usage limit\nResets in 3 hours\nModel: synthetic-model-one';
+
+function answerTurn(options = {}) {
+    const turn = element('div', { classes: ['answer'] });
+    if (options.answerText) { append(turn, element('div', { classes: ['body'], innerText: options.answerText })); }
+    if (options.cardText) {
+        append(turn, element('div', { innerText: options.cardText }, { role: 'button' }));
+    }
+    return turn;
+}
+
+function banner(text) {
+    return element('div', { classes: ['banner'], innerText: text }, { role: 'status' });
+}
+
+// ------------------------------------------------------------ harness -------
+let passed = 0;
+const failures = [];
+
+function check(name, fn) {
+    try { fn(); passed++; console.log('PASS  ' + name); }
+    catch (error) { failures.push(name + ' :: ' + error.message); console.log('FAIL  ' + name); console.log('      ' + error.message); }
+}
+
+function fail(message) { throw new Error(message); }
+
+function assertEqual(expected, actual, label) {
+    const a = JSON.stringify(expected);
+    const b = JSON.stringify(actual);
+    if (a !== b) { fail((label ? label + ': ' : '') + 'expected ' + a + ' got ' + b); }
+}
+
+function assertTrue(value, label) { if (!value) { fail('expected true: ' + label); } }
+
+// --------------------------------------------------------------- tests ------
+
+check('card: a limit card inside the newest answer is reported, with its reset window', () => {
+    const doc = makeDocument([answerTurn({ answerText: 'an older answer' }), answerTurn({ cardText: CARD_TEXT })]);
+    const quota = readQuota(doc, '.answer', '');
+    assertEqual(true, quota.present, 'present');
+    assertEqual('third_party_usage_limit', quota.kind, 'kind');
+    assertEqual(1, quota.index, 'the newest answer is the one examined');
+    assertEqual(2, quota.answers, 'how many answers the page had');
+    assertEqual('3 hours', quota.resetIn, 'reset window');
+    assertEqual('synthetic-model-one', quota.model, 'labelled model');
+    assertEqual('newest_answer', quota.scope, 'scope');
+});
+
+check('card: an older card is invisible, because only the newest answer is read', () => {
+    // The measured page still shows yesterday's card. The newest answer is a
+    // real answer, so the classifier must report no card at all.
+    const doc = makeDocument([answerTurn({ cardText: CARD_TEXT }), answerTurn({ answerText: 'a normal answer' })]);
+    const quota = readQuota(doc, '.answer', '');
+    assertEqual(false, quota.present, 'present');
+    assertEqual('no_card_in_newest_answer', quota.reason, 'reason');
+});
+
+check('card: ordinary answer text that mentions a limit is never a card', () => {
+    const doc = makeDocument([answerTurn({ answerText: 'I hit the rate limit three times, then reached the goal.' })]);
+    const quota = readQuota(doc, '.answer', '');
+    assertEqual(false, quota.present, 'present');
+});
+
+check('card: a card that does not begin with the error label is not taken', () => {
+    const doc = makeDocument([answerTurn({ cardText: CARD_TEXT.replace(/^Error\s*/, 'Notice: ') })]);
+    const quota = readQuota(doc, '.answer', '');
+    assertEqual(false, quota.present, 'present');
+});
+
+check('card: the right words in an element with no error role are not a card', () => {
+    const turn = element('div', { classes: ['answer'] });
+    // The same text, but as a plain paragraph: no role, no card.
+    append(turn, element('p', { innerText: CARD_TEXT }));
+    const quota = readQuota(makeDocument([turn]), '.answer', '');
+    assertEqual(false, quota.present, 'present');
+});
+
+check('card: an answer-length blob is not a card, even with the right opening', () => {
+    const long = CARD_TEXT + '\n' + 'filler sentence about the same subject. '.repeat(20);
+    const doc = makeDocument([answerTurn({ cardText: long })]);
+    const quota = readQuota(doc, '.answer', '');
+    assertEqual(false, quota.present, 'present');
+});
+
+check('card: a page with no answer container says so instead of scanning the page', () => {
+    const quota = readQuota(makeDocument([element('div', { innerText: CARD_TEXT }, { role: 'button' })]), '.answer', '');
+    assertEqual(false, quota.present, 'present');
+    assertEqual(0, quota.answers, 'answers');
+    assertEqual('no_answer_container', quota.reason, 'reason');
+});
+
+check('card: an unsubstituted selector is refused, never treated as a wildcard', () => {
+    const doc = makeDocument([answerTurn({ cardText: CARD_TEXT })]);
+    const quota = readQuota(doc);
+    assertEqual(false, quota.present, 'present');
+    assertEqual('no_answer_selector', quota.reason, 'reason');
+    assertTrue(quota.answers === 0, 'nothing was scanned');
+});
+
+check('banner: it corroborates a matched card only, and only for model and reset', () => {
+    const cardOnly = 'Error\nYou reached your 5-hour third-party usage limit';
+
+    // No card: a banner alone proves nothing.
+    const clean = makeDocument([answerTurn({ answerText: 'a normal answer' }), banner('Resets in 3 hours. Model: synthetic-model-one')]);
+    const cleanQuota = readQuota(clean, '.answer', '.banner');
+    assertEqual(false, cleanQuota.present, 'a banner alone is not a card');
+    assertEqual('', cleanQuota.resetIn, 'and it is not read for fields');
+
+    // Card matched, so the banner may fill what the card left out.
+    const matched = makeDocument([answerTurn({ cardText: cardOnly }), banner('Resets in 3 hours. Model: synthetic-model-one')]);
+    const matchedQuota = readQuota(matched, '.answer', '.banner');
+    assertEqual(true, matchedQuota.present, 'present');
+    assertEqual('3 hours', matchedQuota.resetIn, 'reset from the banner');
+    assertEqual('synthetic-model-one', matchedQuota.model, 'model from the banner');
+});
+
+check('privacy: no card text is returned, and a captured field is dropped when it looks like an address', () => {
+    const card = 'Error\nYou reached your 5-hour third-party usage limit\nResets in 3 hours\nModel: model@handle';
+    const doc = makeDocument([answerTurn({ cardText: card })]);
+    const quota = readQuota(doc, '.answer', '');
+    const serialised = JSON.stringify(quota);
+    assertTrue(serialised.indexOf('5-hour') < 0, 'the card text is not returned');
+    assertEqual('', quota.model, 'an address-shaped field is dropped');
+    assertEqual('3 hours', quota.resetIn, 'the rest is kept');
+});
+
+check('hygiene: the classifier reads the DOM only', () => {
+    for (const token of ['document.cookie', 'localStorage', 'sessionStorage', 'WebSocket', 'XMLHttpRequest', 'fetch(', 'navigator.clipboard']) {
+        if (CLASSIFIER_SOURCE.indexOf(token) >= 0) { fail('the classifier must not reference ' + token); }
+    }
+    if (/[A-Za-z]:\\\\Users\\\\/.test(CLASSIFIER_SOURCE)) { fail('the classifier must not name a local path'); }
+});
+
+console.log('');
+if (failures.length > 0) {
+    console.log('failed ' + failures.length + ', passed ' + passed);
+    for (const failure of failures) { console.log('  - ' + failure); }
+    process.exit(1);
+}
+console.log('passed ' + passed + ', failed 0');
