@@ -165,9 +165,9 @@ try {
             else {
                 if ($result.Count -eq 0) { Write-Output 'no tracked requests in the local store' }
                 foreach ($item in $result) {
-                    Write-Output ("{0}  {1}  {2}  origin={3}  delivered={4}  automation={5}  reason={6}" -f `
+                    Write-Output ("{0}  {1}  {2}  origin={3}  delivered={4}  automation={5}  reason={6}  lateReads={7}" -f `
                         $item.requestId, $item.state, $item.destination, $item.origin, $item.delivered,
-                        $(if ($item.automation) { $item.automation } else { '-' }), $item.reason)
+                        $(if ($item.automation) { $item.automation } else { '-' }), $item.reason, $item.lateReads)
                 }
                 if ($result.Count -gt 0) { Write-Output ("store: " + $result[0].storePath) }
             }

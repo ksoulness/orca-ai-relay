@@ -430,6 +430,7 @@ function New-TrackingRecord {
             reason        = ''
             hasSignal     = $false
             streaming     = $null
+            lateReads     = 0
         }
         replies                 = [pscustomobject]@{
             answerPath  = ''
@@ -1218,6 +1219,10 @@ function Invoke-TrackingTick {
         }
         $actions = New-Object System.Collections.Generic.List[string]
         $state = [string](Get-RelayField $record 'state')
+        # A late recovery read is a deliberate, manual act: it is the only way
+        # an answer that arrived after the record was closed can still be handed
+        # back. It is counted and logged so the record shows it was manual.
+        $lateRecovery = ($Late -and $state -eq 'timed_out')
         $terminal = $script:TrackingTerminalStates -contains $state
 
         if ($terminal -and -not ($state -eq 'timed_out' -and $Late)) {
@@ -1302,6 +1307,12 @@ function Invoke-TrackingTick {
         $readExpression = [string](Get-TrackedPath $target 'observe.readExpression')
         $model = Read-TrackingPageModel -Orca $Orca -PageId $binding.pageId -ReadExpression $readExpression
         Set-TrackedPath -Record $record -Path 'collect.hasSignal' -Value $model.hasSignal
+        if ($lateRecovery) {
+            Set-TrackedPath -Record $record -Path 'collect.lateReads' -Value ([int](Get-TrackedPath $record 'collect.lateReads') + 1)
+            Add-TrackingEvent -Record $record -Code 'late_recovery_read' -Detail 'operator ran one documented late recovery read after the deadline' -Now $Now
+            $actions.Add('late-recovery-read')
+            $saved = $true
+        }
 
         if ($model.sendStatus -in @('quota_exceeded', 'disabled', 'ambiguous')) {
             Set-TrackedPath -Record $record -Path 'send.status' -Value $model.sendStatus
@@ -1441,11 +1452,18 @@ function Invoke-TrackingTick {
                         Set-TrackedPath -Record $record -Path 'delivery.receipt' -Value $receipt
                         Set-TrackedPath -Record $record -Path 'delivery.deliveredAt' -Value $Now.ToString('o')
                         Set-TrackedPath -Record $record -Path 'delivery.confirmed' -Value $true
-                        Set-TrackingState -Record $record -State 'delivered' -Detail ('handed back via ' + $deliveryPlan.method) -Now $Now
+                        $detail = 'handed back via ' + $deliveryPlan.method
+                        if ($lateRecovery) { $detail = $detail + ' (late recovery read, after the deadline)' }
+                        Set-TrackingState -Record $record -State 'delivered' -Detail $detail -Now $Now
                         $state = 'delivered'
                         $result.state = 'delivered'
                         $result.changed = $true
-                        $result.note = 'answer handed back to the originating chat, confirmed by the reply receipt'
+                        $result.note = if ($lateRecovery) {
+                            'answer handed back by a manual late recovery read, confirmed by the reply receipt; the scheduled ticks had already closed this request at the deadline'
+                        }
+                        else {
+                            'answer handed back to the originating chat, confirmed by the reply receipt'
+                        }
                         $actions.Add('remove-automation')
                         $saved = $true
                     }
@@ -1604,6 +1622,7 @@ function Get-TrackingStatus {
                 automationRemoved = [bool](Get-TrackedPath $record 'automation.removalConfirmed')
                 reason      = [string](Get-TrackedPath $record 'collect.reason')
                 pageSignal  = [bool](Get-TrackedPath $record 'collect.hasSignal')
+                lateReads   = [int](Get-TrackedPath $record 'collect.lateReads')
                 storePath   = $resolvedStore
             })
     }

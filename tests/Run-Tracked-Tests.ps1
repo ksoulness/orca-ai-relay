@@ -759,6 +759,62 @@ Test-Case 'tick: a late answer after the deadline needs the documented -Late rec
     Assert-Equal 'timed_out' $plain.state 'a plain tick never revives a finished request'
     $revived = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Late -Now $golden.AddMinutes(6))[0]
     Assert-Equal 'delivered' $revived.state
+    # A manual late read has to be visible as such in the record and the status.
+    $record = Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1'
+    Assert-Equal 1 $record.collect.lateReads 'the late read is counted'
+    Assert-True (@($record.events | Where-Object { $_.code -eq 'late_recovery_read' }).Count -ge 1) 'the late read is logged'
+    Assert-Contains $revived.note 'late recovery read' 'the result says it was manual, not a scheduled handback'
+    Assert-Contains ([string](@($record.events)[-1].detail)) 'handed back via orchestration reply' 'the state detail keeps the method'
+    $status = @(Get-TrackingStatus -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir)[0]
+    Assert-Equal 1 $status.lateReads 'status surfaces the late read'
+    Assert-True ($revived.actions -contains 'late-recovery-read') 'the tick reports the recovery read as an action'
+}
+
+Test-Case 'deadline race: an answer seen by the tick that crosses the deadline is delivered, not closed' {
+    # The record is only unrecoverable once a tick observes "past grace and no
+    # complete answer". A complete answer wins, whenever the tick happens.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText))
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("answered in the end`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    # well past the deadline (600s) and past the grace (720s), first tick since the send
+    $wayLate = ([datetime]'2031-01-01T00:00:00Z').AddSeconds(3600)
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now $wayLate)[0]
+    Assert-Equal 'delivered' $tick.state 'a complete answer is never thrown away by the clock'
+    Assert-Equal 0 (Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1').collect.lateReads 'no late recovery was needed'
+}
+
+Test-Case 'deadline race: the timeout tick removes the automation, so a later answer needs a manual read' {
+    # This is the ordinary generated schedule: no -Late anywhere in it. Once a
+    # tick closes the request, its automation goes too, which is why the recovery
+    # is deliberate rather than automatic.
+    $dir = New-TempDir
+    $cfg = Get-TrackingConfig -Path (New-TrackedConfigPath -StorePath $dir)
+    $fake = New-TrackedFake -Pages @(New-PageModel -Turns @($script:TurnText)) `
+        -Automations @('aaaaaaaa-0000-4000-8000-0000000000a1') -ProbeStorePath $dir -ProbeRequestId 'req-synthetic-1'
+    $trackArgs = New-StartArguments -Config $cfg -Orca $fake -StorePath $dir -Send
+    [void](Start-TrackedRequest @trackArgs)
+    Set-TestRecordFields -StorePath $dir -RequestId 'req-synthetic-1' -Fields @{
+        'automation.id'               = 'aaaaaaaa-0000-4000-8000-0000000000a1'
+        'automation.createdConfirmed' = $true
+    } | Out-Null
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @('still writing'))
+    $script:Tracked.pageIndex = 0
+    $late = ([datetime]'2031-01-01T00:00:00Z').AddSeconds(800)
+    $tick = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now $late)[0]
+    Assert-Equal 'timed_out' $tick.state
+    Assert-Equal 1 (Get-TrackedCalls 'automations remove').Count 'the timeout tick takes its automation away'
+    Assert-True (Get-TestRecord -StorePath $dir -RequestId 'req-synthetic-1').automation.removalConfirmed
+    # The answer turns up afterwards; a generated (plain) tick stays closed.
+    $script:Tracked.pages = @(New-PageModel -Turns @($script:TurnText) -Answers @("arrived after the close`n$($script:FixedMarker)") -Complete $true)
+    $script:Tracked.pageIndex = 0
+    $plain = @(Invoke-TrackingTick -Config $cfg -RequestId 'req-synthetic-1' -StorePath $dir -Orca $fake -Execute -Now $late.AddMinutes(2))[0]
+    Assert-Equal 'timed_out' $plain.state
+    Assert-Contains $plain.note 'deadline passed'
+    Assert-Equal 0 (Get-TrackedCalls 'orchestration reply').Count 'no automatic late handback'
 }
 
 # ---------------------------------------------------------- delivery ----

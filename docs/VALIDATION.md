@@ -59,8 +59,18 @@ independent lookup found it absent and the other rules unchanged. The tracked
 code was changed to match: the handback outcome is written to the store before
 the removal call (removal deletes the run history), and a tick now plans
 `--runs-in new --results-to none` so a one-minute run posts nothing into a chat.
-Self-removal therefore moved from "unverified" to "verified"; the cross-chat
-reply from a scheduled run is the one end-to-end item still open.
+Self-removal therefore moved from "unverified" to "verified".
+
+The full loop was then live-verified end to end, on a real ChatGPT conversation.
+The page held exactly one user turn carrying the request's marker and an answer;
+the record showed `page_signal_and_marker`; the handback to the initial
+orchestration request was confirmed by a receipt; the durable state read
+`delivered`; and the automation was absent afterwards. After the first scheduled
+runs were skipped (below), the rule was corrected in place to `-Mode precheck` /
+`-Mode tick`, and its next scheduled tick handed back exactly the original answer
+text — with the marker stripped — to the chat that asked, producing exactly one
+receipt. No conversation text, message id or automation id from that run is
+recorded in this repository; only the shape of the evidence is.
 
 The first live run against a real ChatGPT conversation then found a defect the
 offline suite could not: the plan generated `-Precheck` and `-Tick` as if they
@@ -117,7 +127,7 @@ is checked by the same suite that is described here.
 pwsh -NoProfile -File .\tests\Run-Tracked-Tests.ps1
 ```
 
-Result: **86 passed, 0 failed.**
+Result: **88 passed, 0 failed.**
 
 | area | cases | proves |
 | --- | --- | --- |
@@ -133,6 +143,7 @@ Result: **86 passed, 0 failed.**
 | automation | 11 | the plan is one cron run per minute, `--runs-in new --results-to none`, with a precheck, and creates nothing; an explicit chat results-to is possible but never the default; an unusable `runsIn`/`resultsTo` is refused; a missing bot name is refused; create confirms the listed id; an id-less create is recovered from the listing by its unique name; a create that cannot be found again is a loud stop; removal is confirmed by listing again; an unconfirmed removal stays recorded; the precheck keeps live runs and skips finished ones; an abandoned request still loses its automation |
 | housekeeping order | 1 | the store already says `delivered`, with the receipt recorded, at the moment the automation removal call arrives — because removal takes the run history with it |
 | generated argv binding | 7 | a value with a space is quoted and one containing a double quote is refused (`RLY443`); the generated precheck line, run through `pwsh -Command`, exits 0 while the request is live and 1 once it is finished, with no parameter-binding error; the same line also parses under `cmd /c`; the generated tick line binds every flag and stops at `RLY422` on a missing store, before any browser work; a made-up `-Precheck` flag is refused by the entry point, which is the live failure this area exists for; the shipped docs name the same flags the generator emits |
+| deadline race and late recovery | 2 | a complete answer seen by the tick that crosses the deadline is delivered rather than closed, however late, and needs no recovery read; the timeout tick removes the automation in that same tick, after which a plain (generated) tick stays closed and a manual `-Late` read is the only handback — counted in `collect.lateReads`, logged as `late_recovery_read`, reported as an action and surfaced by `-Mode status` |
 | restart | 3 | a send interrupted before confirmation recovers to `sent` without resending; a send that cannot be proven becomes `uncertain_dispatch`; a fresh module load rebuilds the request from disk |
 
 Every case uses an injected fake invoker with synthetic page reads from
@@ -198,14 +209,14 @@ code, a desktop adapter, or a copy of an installed profile.
 - Destination names are compared by whole name, ignoring letter case. Nearby
   names (`Muse网页` and `Muse webpage`) are not treated as the same destination,
   and nothing warns that they look alike: choose names that cannot be confused.
-- Of the tracked trial's runtime questions, two are now settled on real Orca:
-  a scheduled run removing its own automation, and the
-  `--runs-in new --results-to none` pairing (see above). Still open: cross-chat
-  `orchestration reply` from a scheduled run (the one end-to-end item), the
-  exact shape of the create reply (with a listing-name fallback in place),
-  precheck exit semantics on this build, and whether a missed-run grace window is
-  needed. They are steps 4 to 6 of the live trial in
-  [TRACKED-TRIAL.md](TRACKED-TRIAL.md).
+- Of the tracked trial's runtime questions, four are now settled on real Orca: a
+  scheduled run removing its own automation, the
+  `--runs-in new --results-to none` pairing, the cross-chat
+  `orchestration reply` from a scheduled run, and skip-on-a-failing-precheck
+  (see above). Still open: the exact shape of the create reply (with a
+  listing-name fallback in place), the continue-on-a-successful-precheck half,
+  and whether a missed-run grace window is needed. They are steps 4 to 6 of the
+  live trial in [TRACKED-TRIAL.md](TRACKED-TRIAL.md).
 - `observe.readExpression` and the optional page completion signal are
   site-specific. Without a signal the trial falls back to quiescence, which is
   weaker against a page that pauses mid-answer.

@@ -276,15 +276,49 @@ Either way the record says `verifiable: false`.
 | the page reports `streaming: true`, or the marker is not the last line | keeps waiting |
 | two different answers carry the marker | never concatenated, never delivered; reported as ambiguous |
 | the deadline and late grace both pass | `timed_out`, terminal, no resend, automation removed |
-| an answer arrives after the deadline | one documented recovery read with `-Late` |
+| an answer arrives after the deadline while the record is still open | delivered by whatever tick sees it, however late: a complete answer always wins |
+| an answer arrives after the record was closed as `timed_out` | one manual recovery read with `-Late`, counted and logged in the record |
 | the process dies mid-send | next tick proves the turn or closes as `uncertain_dispatch` |
 | the store cannot be read | `RLY425`: refused; `state.json.bak` beside it is the last good copy |
 | the temporary automation cannot be removed | recorded, retried on the next tick, and the precheck makes it inert |
 
+## The deadline race, and the one manual recovery
+
+The two rows above about a late answer are not the same rule, and the difference
+is what makes a scheduled tick safe to run every minute.
+
+While a record is open, the clock never throws an answer away: the tick reads the
+page first, and if the answer is complete it is delivered even if the deadline
+and the grace window are long gone. The clock only closes a record when a tick
+observes "past the grace window and no complete answer" — and **that same tick
+removes the automation**, because a request that produced nothing must not keep a
+one-minute rule alive forever.
+
+So the recoverable window ends at the first tick after the grace window that
+finds no answer. From that moment the record is `timed_out`, terminal, and its
+automation is gone; an answer that turns up afterwards is not lost, but picking
+it up is now a deliberate act:
+
+```powershell
+./scripts/Relay-Tracked.ps1 -ConfigPath ./relay.tracked.json -Mode tick -RequestId <request> -Execute -Late
+```
+
+That is exactly what the live trial did when its first scheduled runs were being
+skipped: the corrected rule carried `-Late` for that one request, and the read
+that followed handed the answer back.
+
+`-Late` is **not** in the generated tick command, and must not be: a generated
+`-Late` would make every closed request collectible again forever, which is not a
+deadline at all. The manual read is recorded so the two are never confused —
+`collect.lateReads` counts it, the event log gets `late_recovery_read`, the
+state detail says `(late recovery read, after the deadline)`, and `-Mode status`
+prints `lateReads=<n>`. A handback produced that way also says so in its own
+result note, so nobody can read it later as a scheduled delivery.
+
 ## What is verified, and what is not
 
 Verified offline, on this machine, with fakes: everything in the table above,
-86 cases in `tests/Run-Tracked-Tests.ps1`, plus the raw suite and the data
+88 cases in `tests/Run-Tracked-Tests.ps1`, plus the raw suite and the data
 audit. Verified by reading the installed CLI (`orca 1.4.304`):
 `orca automations create|edit|remove|list|show|trigger-options --help`, and
 `orca orchestration reply --help` (`--id`, `--body-file`, `--from`).
@@ -328,30 +362,34 @@ things, one of them by failing:
   against the entry point through a real shell (`pwsh -Command` and `cmd /c`),
   which is what the old self-consistent string assertions could never catch.
 
-**Still not verified at runtime.** Each one is a step of the live trial below:
+The corrected rule then ran the loop by itself, and the scheduled handback
+passed: the page held exactly one user turn carrying the request's marker and an
+answer, the rule's own scheduled tick handed back **exactly that answer, with the
+marker stripped**, to the initial orchestration request in the chat that asked,
+produced exactly one receipt, left the durable state `delivered`, and left no
+automation behind. So the end-to-end path is live-verified: send once, wait on a
+schedule, hand back once, clean up once. (No conversation text, message id or
+automation id from that run appears in this repository.)
+
+**Still not verified at runtime:**
 
 1. That `orca automations create --json` returns the new id where
    `Read-TrackingAutomationId` looks for it. The name lookup above is the
    fallback, and it only works if the create really landed, so this is a
    cosmetic unknown rather than a blocker.
-2. That `orca orchestration reply --id <message>` issued **by a scheduled run**
-   wakes the original chat. The call itself is now observed working — the live
-   record carries a confirmed receipt — so what is left is only that a scheduled
-   run, rather than a hand-run tick, makes it. **This is the one remaining
-   end-to-end unknown.**
-3. That a *successful* precheck keeps the run: skip-on-failure is observed, the
+2. That a *successful* precheck keeps the run: skip-on-failure is observed, the
    continue-on-zero half has not been seen from Orca itself yet.
-4. That `--missed-run-grace-minutes` is needed at all: a one-minute schedule on
+3. That `--missed-run-grace-minutes` is needed at all: a one-minute schedule on
    a sleeping machine can miss runs, and this trial does not set the grace
    window yet.
-5. Any page-specific expression: `readExpression`, `conversationRegex`, and the
+4. Any page-specific expression: `readExpression`, `conversationRegex`, and the
    `complete`/`streaming` signals are per-site and must be measured by hand on
    the real page. Without them the trial still works, but completion falls back
    to quiescence, which is weaker against a streaming pause.
-6. Whether the page ever renders the instruction into the assistant answer as a
+5. Whether the page ever renders the instruction into the assistant answer as a
    quote. If it does, the marker can appear twice; the trial then refuses the
    answer instead of delivering half of it.
-7. Whether an explicit `--results-to chat` is wanted at all. It works as a
+6. Whether an explicit `--results-to chat` is wanted at all. It works as a
    setting, but it means the chat gets a message every minute, so the default is
    silence and an answer with a chat origin is kept in the local answer file
    until someone reads it.
