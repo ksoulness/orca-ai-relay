@@ -386,31 +386,41 @@ One pass covered every destination the relay workspace keeps open: `Dot`, `gpt`,
 `Muse网页`, `Hark`, `AGY`, `Claude`, `豆包` and `DeepSeek`. Each got its own
 adapter (composer, submit path, read expression), its own request record, its own
 one-minute automation and its own originating message. Every prompt was benign,
-short, and identical in shape: a numbered list (100 or 200 lines) with a
-`CHECK-FIRST` first line, a `CHECK-MIDDLE` middle line and a `CHECK-FINAL` last
-line, so order, tail and completeness can be checked without reading anything
+short, and identical in shape: a numbered list (100 or 200 items) with a
+`CHECK-FIRST` first item, a `CHECK-MIDDLE` middle item and a `CHECK-FINAL` last
+item, so order, tail and completeness can be checked without reading anything
 private. Nothing about the conversations themselves is recorded here: no URLs, no
-page or message ids, no text.
+page or message ids, no text, and no exact local timing — durations appear in
+coarse bands only.
 
-| destination | sent | marker turn | completion | assistant bubbles (counted) | answer | checks | receipt | automation gone |
+| destination | sent | marker turn | completion | assistant bubbles (counted) | items received / requested | checks | receipt | automation gone |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Dot` | once | confirmed | quiescence | 3, joined (638+753+714) | 131 lines / 2066 chars | first, middle, final | yes | yes |
-| `gpt` | once | confirmed | page signal | 1 | 100 lines / 1028 chars | first, middle, final | yes | yes |
-| `gpt` (heavier retry) | once | confirmed | page signal | 1 | 200 lines / 2529 chars | first, middle, final | yes | yes |
-| `gpt` (independent trial, other thread) | once | confirmed | page signal | 1 | 180 ordered items / 7354 chars | start, middle, end | yes | yes |
-| `Muse网页` | once | confirmed | page signal | 3, joined (402+412+256) | 100 lines / 1031 chars | first, middle, final | yes | yes |
-| `AGY` | once | confirmed | quiescence | 1 | 100 lines / 1228 chars | first, middle, final | yes | yes |
-| `Claude` | once | confirmed | page signal | 1 | 100 lines / 1177 chars | first, middle, final | yes | yes |
-| `豆包` | once | confirmed | quiescence | 1 | 100 lines / 1422 chars | first, middle, final | yes | yes |
-| `DeepSeek` | once | confirmed | quiescence | 1 | 100 lines / 1034 chars | first, middle, final | yes | yes |
-| `Hark` | once (+1 bounded retry) | confirmed | none — the page refuses the marker | 1 per attempt | short refusal, no marker | — | no | yes (abandoned) |
+| `Dot` | once | confirmed | quiescence | 3, joined (638+753+714) | 200 / 200, in order | first, middle, final | yes | yes |
+| `gpt` | once | confirmed | page signal | 1 | 100 / 100, in order | first, middle, final | yes | yes |
+| `gpt` (heavier retry) | once | confirmed | page signal | 1 | 200 / 200, in order | first, middle, final | yes | yes |
+| `gpt` (independent trial, same bound conversation) | once | confirmed | page signal | 1 | 180 / 180, in order | its own start, middle, end | yes | yes |
+| `Muse网页` | once | confirmed | page signal | 3, joined (402+412+256) | 100 / 100, in order | first, middle, final | yes | yes |
+| `AGY` | once | confirmed | quiescence | 1 | 100 / 100, in order | first, middle, final | yes | yes |
+| `Claude` | once | confirmed | page signal | 1 | 100 / 100, in order | first, middle, final | yes | yes |
+| `豆包` | once | confirmed | quiescence | 1 | 100 / 100, in order | first, middle, final | yes | yes |
+| `DeepSeek` | once | confirmed | quiescence | 1 | 100 / 100 distinct, in order | first, middle, final | yes | yes |
+| `Hark` | once (+1 bounded retry) | confirmed | none — the page refuses the marker | 1 per attempt | no items, no marker | — | no | yes (abandoned) |
 
 That bubble column is a physical count of rendered assistant messages per turn,
 not paragraphs. Multi-bubble was only physically observed on `Dot` and
 `Muse网页`; every other page emitted one bubble for the reply, so multi-bubble is
 recorded as **unobserved** there. `Hark` is an explicit **non-pass**: its own
 assistant refused twice to emit the completion line, nothing could be attributed,
-and the test was not retried again with the marker forced.
+the test was not retried again with the marker forced, and no further message of
+any kind was sent to that page.
+
+The item column is counted, not inferred from line breaks: `Dot`'s reply arrived
+as 131 non-empty lines but 200 distinct ordered indices, because its earliest
+bubble came back through `textContent` with the line breaks collapsed and 70
+items share one long line. Line count is a rendering artefact here, not a
+shortfall, and `DeepSeek` is the mirror case — four of its items repeat their own
+index label inside the text, so a naive index-token count reads 104 while the
+distinct indices are exactly 1..100.
 
 Seven of eight therefore ran the whole path: resolve, one send, marker turn
 confirmed on the page, scheduled collection, one handback with a receipt, exactly
@@ -423,28 +433,33 @@ one automation created and removed. What each page needed, briefly:
   kept page order, and the marker only ever sat on the last bubble. `Muse网页`
   did the same three-bubble split, and its joined text matches the delivered
   file character for character.
-- `gpt` — its own per-turn state attribute is a real completion signal, so the
-  answer is delivered on the read that sees `complete`, without waiting for
-  quiescence.
-- `Muse网页` — role attributes carry user/assistant, `aria-busy` is a real
-  streaming signal, and the answer body has its own element.
+- `gpt` — its own per-turn state attribute is usable as a completion signal: it
+  was read as `complete` on the finished turns, so the answer is delivered on the
+  read that sees `complete` without waiting for quiescence. The other value (a
+  turn still generating) was not observed on this page, so the signal is trusted
+  only in the direction that is measured.
+- `Muse网页` — role attributes carry user/assistant, the answer body has its own
+  element, and the assistant container exposes an `aria-busy` attribute that read
+  `false` once the answer was complete; what it reads during generation was not
+  observed here either.
 - `AGY` — the composer is an unnamed `contenteditable` (hence
   `composer.selector`), the send button is the only submit (hence
   `send.selector`), and the answer element renders with `white-space: normal`,
   so `innerText` collapses every line: the newline-preserving read is required
   or the marker never counts as the last line.
-- `Claude` — `data-is-streaming` on the assistant row is a real signal.
+- `Claude` — `data-is-streaming` on the assistant row read `false` on completed
+  answers; the streaming half of that signal was not observed in this pass.
 - `豆包` — no accessible textbox at all in the interactive snapshot; the editor is
   a bare ProseMirror `contenteditable`, so `composer.selector` again, and user
   vs assistant are told apart by the send-boundary attribute.
 - `DeepSeek` — plain class-based DOM, user messages have no markdown body, answers
   do.
 - `Hark` — the send and the marker turn worked, but that page's own assistant
-  refused twice, in plain words, to emit the completion line ("the list yes, the
-  RELAY validation line no: Hark is not part of this kind of relay"). Without the
-  marker no answer can ever be attributed, so the request was closed by hand
-  rather than left to time out. Multi-bubble and slow generation are therefore
-  **unobserved** for Hark, and so is delivery.
+  refused twice, in plain words, to emit the completion line, on the grounds that
+  its chat is not part of this kind of relay. Without the marker no answer can
+  ever be attributed, so the request was closed by hand rather than left to time
+  out. Multi-bubble and slow generation are therefore **unobserved** for Hark,
+  and so is delivery.
 
 One routing fact this pass settled, and it is the one that would otherwise
 silently spoil a handback: a scheduled tick runs as the bot, and Orca refuses a
@@ -456,15 +471,23 @@ is on the orchestration side, not in the relay: the request's origin has to be a
 message that was sent **to the relay bot**. That is how all eight destinations
 were finally run, and it is why every handback above carries a receipt.
 
-Also worth recording: generation was faster than the schedule on every page that
-answered, so "still streaming across two consecutive one-minute polls" was not
-observed anywhere, including on the two heavier 200-line prompts. What the polls
-did show is the intended sequence — a first read that waits for stability (or
-sees the page signal) and a later read that completes. Two records
-(`Muse网页` and `Claude`) lost their own store update to the concurrent-write bug
-described above; their receipts had already been produced, so both were
-reconciled from the originating chat and the reconciliation is recorded as an
-event in the store, not passed off as a scheduled write.
+Also worth recording, because it is easy to over-claim: a pending poll proves
+only that the request still had no complete answer at that moment. It can be
+pending because of the quiescence rule, a late-starting scheduled run, or
+housekeeping — not necessarily because the page was generating slowly. So slow
+generation is claimed exactly once: `gpt`, in the same bound ordinary
+conversation, took three successful scheduled checks in consecutive minutes and
+was still awaiting its first complete answer on the second of them, delivering in
+the fourth minute. That is a real multi-minute pending state, and it is **not** a
+claim that the page's streaming indicator was observed active — it was never read
+as true, so that half stays unobserved. For the other destinations the extra
+polls (`AGY` the most, a couple each on `豆包`, `DeepSeek` and the 2nd `Dot`
+request) are recorded as polls, with no page-level streaming signal seen and no
+slow-generation claim made. `Hark`'s pending polls are a refusal, not a slow
+answer. Two records (`Muse网页` and `Claude`) lost their own store update to the
+concurrent-write bug described above; their receipts had already been produced,
+so both were reconciled from the originating chat and the reconciliation is
+recorded as an event in the store, not passed off as a scheduled write.
 
 ## What is verified, and what is not
 

@@ -205,22 +205,28 @@ that request's own turn (not paragraphs, not inferred), the run column is the
 number of scheduled one-minute runs that actually happened — counted from the
 relay bot's own run conversations — and "pending" is how many of those runs
 quoted a state of `sent`/`sending`, i.e. polls that ran while the answer was
-still owed, rather than a figure derived from the delivery clock.
+still owed, rather than a figure derived from the delivery clock. Durations are
+given in coarse bands only: this document publishes no exact local timing, no
+clock timestamp, and nothing from a conversation.
 
-| destination | state | completion | bubbles (lengths) | marker bubbles | answer | tail | elapsed | runs (pending) | receipt | automation removed |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Dot` (2nd request) | delivered | quiescence | 3 (638+753+714) | 1 | 131 lines / 2066 chars | `CHECK-FINAL` last | 246 s | 4 (3) | yes | yes |
-| `Dot` (1st request) | `manual_intervention`, a false negative | — | 3 (368+373+235) | 1 | not delivered | — | — | 4 (1) | no | yes |
-| `gpt` (1st request) | delivered, handback unconfirmed | page signal | 1 (observed at collection; the turn is now outside the rendered window) | 1 | 100 lines / 1028 chars | `CHECK-FINAL` last | — | 1 | no | yes |
-| `gpt` (2nd request, heavier) | delivered | page signal | 1 (2572) | 1 | 200 lines / 2529 chars | `CHECK-FINAL` last | 55 s | 1 (0) | yes | yes |
-| `gpt` (independent trial by Win, same page) | delivered to its own source chat | page signal | 1 (7397) | 1 | 180 ordered items, start/mid/end checks | end check present | ≈251 s | 3 (2) + 1 delivering | yes | yes |
-| `Muse网页` | delivered | page signal | 3 (402+412+256) | 1 | 100 lines / 1031 chars | `CHECK-FINAL` last | 287 s | 1 (0) | yes | yes |
-| `AGY` | delivered | quiescence | 1 (1271) | 1 | 100 lines / 1228 chars | `CHECK-FINAL` last | 375 s | 6 (5) | yes | yes |
-| `Claude` | delivered | page signal | 1 (1221) | 1 | 100 lines / 1177 chars | `CHECK-FINAL` last | 254 s | 1 (0) | yes | yes |
-| `豆包` | delivered | quiescence | 1 (1465) | 1 | 100 lines / 1422 chars | `CHECK-FINAL` last | 167 s | 3 (2) | yes | yes |
-| `DeepSeek` | delivered | quiescence | 1 (1078) | 1 | 100 lines / 1034 chars | `CHECK-FINAL` last | 158 s | 3 (2) | yes | yes |
-| `Hark` (1st) | abandoned, explicit non-pass | none — the page refused the marker | 1 (80) | 0 | short refusal | — | — | 7 (7) | no | yes |
-| `Hark` (2nd, one bounded lighter retry) | abandoned, explicit non-pass | none — the page refused the marker again | 1 (52) | 0 | short refusal | — | — | 2 (2) | no | yes |
+The item column is counted, not eyeballed: distinct `第N项` indices in the
+delivered text, whether they run 1..N in order, and how many non-empty lines
+carry no item at all (headings, rules, separators, a leftover marker line).
+
+| destination | state | completion | bubbles (lengths) | marker bubbles | items received / requested | item order & wrappers | tail | delivered after | runs (pending) | receipt | automation removed |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `Dot` (2nd request) | delivered | quiescence | 3 (638+753+714) | 1 | 200 / 200 in 131 non-empty lines | 1..200 ascending, no duplicates, no missing, 0 wrapper lines | `CHECK-FINAL` last | a few minutes | 4 (3) | yes | yes |
+| `Dot` (1st request) | `manual_intervention`, a false negative | — | 3 (368+373+235) | 1 | not delivered | — | — | — | 4 (1) | no | yes |
+| `gpt` (1st request) | delivered, handback unconfirmed | page signal | 1 (observed at collection; the turn is now outside the rendered window) | 1 | 100 / 100 | 1..100 ascending, no duplicates, no missing, 0 wrapper lines | `CHECK-FINAL` last | under a minute | 1 | no | yes |
+| `gpt` (2nd request, heavier) | delivered | page signal | 1 (2572) | 1 | 200 / 200 | 1..200 ascending, no duplicates, no missing, 0 wrapper lines | `CHECK-FINAL` last | under a minute | 1 (0) | yes | yes |
+| `gpt` (independent trial, same bound conversation) | delivered to its own source chat | page signal | 1 (7397) | 1 | 180 / 180 ordered items | 1..180 ascending, no duplicates; that prompt used its own start/middle/end wording, so the literal `CHECK-*` tokens do not appear | end check present | about four minutes | 3 (2) + the delivering run | yes | yes |
+| `Muse网页` | delivered | page signal | 3 (402+412+256) | 1 | 100 / 100 | 1..100 ascending, no duplicates, no missing, 0 wrapper lines | `CHECK-FINAL` last | a few minutes | 1 (0) | yes | yes |
+| `AGY` | delivered | quiescence | 1 (1271) | 1 | 100 / 100 | 1..100 ascending, no duplicates, no missing, 0 wrapper lines | `CHECK-FINAL` last | several minutes | 6 (5) | yes | yes |
+| `Claude` | delivered | page signal | 1 (1221) | 1 | 100 / 100 | 1..100 ascending, no duplicates, no missing, 0 wrapper lines | `CHECK-FINAL` last | a few minutes | 1 (0) | yes | yes |
+| `豆包` | delivered | quiescence | 1 (1465) | 1 | 100 / 100 | 1..100 ascending, no duplicates, no missing, 0 wrapper lines | `CHECK-FINAL` last | a few minutes | 3 (2) | yes | yes |
+| `DeepSeek` | delivered | quiescence | 1 (1078) | 1 | 100 distinct indices, 104 index tokens | 1..100 ascending; four items repeat their own label in the text, so a naive token count over-counts but nothing is duplicated or missing | `CHECK-FINAL` last | a few minutes | 3 (2) | yes | yes |
+| `Hark` (1st) | abandoned, explicit non-pass | none — the page refused the marker | 1 (80) | 0 | no items, no marker | — | — | — | 7 (7) | no | yes |
+| `Hark` (2nd, one bounded lighter retry) | abandoned, explicit non-pass | none — the page refused the marker again | 1 (52) | 0 | no items, no marker | — | — | — | 2 (2) | no | yes |
 
 Multi-bubble was **physically observed** on `Dot` and `Muse网页` only: three
 distinct assistant bubbles each, marker on the last one, joined in page order.
@@ -229,7 +235,8 @@ multi-bubble is **unobserved** there and their paragraphs were never counted as
 bubbles. `Hark` also rendered one bubble per attempt. `Hark` is a **non-pass**
 and stays one: the page's own assistant refused twice, in plain words, to emit
 the completion line, so nothing could be attributed, no receipt exists, and that
-test was not retried a third time and the marker was not forced.
+test was not retried a third time, the marker was not forced, and no further
+message of any kind was sent to that page afterwards.
 
 Duplicate sends versus intentionally distinct cases: every request carried its
 own unique marker and each page shows exactly one user turn per marker, so
@@ -237,13 +244,20 @@ nothing was sent twice. The repeated pages are distinct prompts, not retries of
 the same test — `Dot` twice (the standard 100-line prompt, then the heavier
 200-line prompt after the first was falsely closed by the virtualisation bug),
 `gpt` three times across two owners (100-line, 200-line, and Win's own 180-item
-trial in a different conversation of the same page), `Hark` twice (the standard
+trial in the very same bound ordinary conversation), `Hark` twice (the standard
 prompt, then one bounded lighter retry). All other destinations were sent once.
 
 Every answer was checked for ordered completeness rather than read for content:
-line count, the three `CHECK-*` lines in the right places, total length and a
-short hash of the delivered file. All nine delivered answers had the first,
-middle and final checks in place and the marker line stripped.
+the distinct item indices, whether they run 1..N in order, duplicates, gaps,
+non-item wrapper lines, the three `CHECK-*` lines at the requested indices, and
+a short hash of the delivered file. Every delivered answer had exactly one
+`CHECK-FIRST`, one `CHECK-MIDDLE` and one `CHECK-FINAL`, the marker line stripped
+(zero marker lines left in any delivered file) and no headings, rules or
+separators. The one number that needs reading twice is `Dot`: its 131 non-empty
+lines are not 131 items — the earliest bubble came back through `textContent`
+with its line breaks collapsed, so 70 items share one long line while the other
+130 lines carry one item each. Counted by item, `Dot` received all 200 requested
+indices in order, so the line count is a rendering artefact and not a shortfall.
 
 What the pass found, and what changed because of it:
 
@@ -287,25 +301,48 @@ What the pass found, and what changed because of it:
   It stays a **non-pass**: the same test was not retried a third time and the
   marker was never forced into the page.
 
-One independent run by a second operator, on the ordinary `gpt` conversation of
-the same page but a different thread, is included above as its own row: one
-submitted user turn, three scheduled checks still waiting at 20:40/20:41/20:42,
-delivery at 20:43:12 into its own source chat, 7354 characters of `G001`..`G180`
-in order with the start, middle and end checks present and the marker stripped,
-one assistant bubble, one receipt, monitor gone. This pass recounted that turn
-independently (a single assistant bubble, 7397 rendered characters, which is the
-delivered text plus the stripped marker line) rather than taking the report on
-trust. Its scheduled waits are its own: my requests on that page had already
-finished, so nothing of mine was pending at 20:40-20:42.
+One independent run by a second operator is included above as its own row. It
+used the **same bound ordinary `gpt` conversation** as this pass, in the same
+page and the same thread — not another conversation — and it is listed separately
+because it is a different prompt and a different owner, not because it ran
+anywhere else. That run reported exactly one submitted user turn, three
+successful scheduled checks in consecutive minutes with the second of them still
+awaiting the first complete answer, delivery in the fourth minute into its own
+source chat, 180 ordered items delivered as 7354 characters with its start,
+middle and end checks present and the marker stripped, one receipt and its
+monitor gone. This pass recounted the turn instead of taking the report on trust:
+one assistant bubble, 180 distinct ordered item markers, 7397 rendered
+characters — the delivered 7354 plus the marker line that the page itself still
+holds and the handback strips. Its scheduled waits were its own; this pass's two
+`gpt` requests on that conversation had both finished before those checks ran, so
+none of this pass's requests was pending during them.
 
 After the pass, `orca automations list` was read back and no rule whose name
 starts `relay` exists: every temporary timer these requests created is gone, and
 none of the machine's other automations was touched.
 
-Not observed anywhere, and recorded as such: a generation that is still active
-across two consecutive one-minute polls. Every answering page finished inside a
-minute, including the two 200-line retries, so the scheduled polls show the
-intended wait-then-complete sequence but not a long-running stream.
+### What the pending polls do and do not prove
+
+A pending poll means one thing only: at that moment the request still had no
+complete, unambiguous answer. It is not, on its own, evidence that the page was
+still generating slowly — a poll can be pending because the completion rule wants
+a second identical read (quiescence), because the scheduled run itself started
+late, or because housekeeping had not finished. So this document claims slow
+generation only where a pending state was actually observed across minutes:
+
+- `gpt`, on the same bound ordinary conversation, one submission: three
+  successful scheduled checks in consecutive minutes, the second of them still
+  awaiting the first complete answer, delivery in the fourth minute. That is a
+  genuine multi-minute pending state. It is **not** a claim that the page's
+  streaming indicator was observed active — that attribute was never read as
+  true for it, and no such claim is made.
+- For every other destination a pending poll is recorded as a poll, not as slow
+  generation: `AGY` had the most of them and `豆包`, `DeepSeek` and the 2nd `Dot`
+  request had a couple each, but no page-level streaming signal was observed on
+  any of them, so their extra polls are attributed to the completion rule, run
+  scheduling or housekeeping, and none of them is reported as a slow page.
+- `Hark`'s polls were pending for the reason given above — the marker never
+  arrived at all — which is a refusal, not a slow answer.
 
 The offline suites were re-run after these changes: 94 tracked cases and 59 raw
 cases plus the data audit, all passing.
