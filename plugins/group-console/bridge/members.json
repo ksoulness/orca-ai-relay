@@ -1,0 +1,60 @@
+{
+  "//": "每个成员的页面读取契约。复制成 members.local.json 可覆盖本文件（*.local.json 已被仓库忽略）。readExpression 与 readExpressionFile 二选一：后者直接复用本仓已实测的适配器文件（相对本目录）。",
+  "//binding": "精确绑定只有一份，且只在 members.local.json 里（已被仓库忽略、不要提交）：顶层 workspaceId = 成员标签页所在的那一个工作区；每个成员的 pageId = 该成员标签页的 browserPageId；conversationKey = URL 里的会话标识（站点有的话）；conversationAnchorSelector = 已知会话里某一行必须仍然存在的精确 CSS 选择器（站点 URL 不带会话标识时首选，例如 Hark 的 [data-message-id=\"...\"]）；conversationAnchor = 首条渲染用户回合的折空白指纹，只在没有选择器时才用；两者的规则都是“必须命中”，不命中即失败关闭。本文件（公开模板）只描述读取契约，不含任何 pageId、工作区和会话标识。",
+  "//bindingRules": "桥只按这份绑定定位标签页：没有 workspaceId → workspace_not_configured；没有 pageId → binding_not_pinned；pageId 找不到 → binding_page_missing；pageId 指向的标签页 URL 或主机不符 → binding_prefix_mismatch；不在该工作区 → workspace_mismatch；会话标识/锚点不符 → conversation_changed；请求的工作区与绑定不一致 → workspace_inconsistent。任何一种都失败关闭，绝不改用“同前缀的另一个标签页”。",
+  "//readExpression": "在成员标签页里求值，返回对象或其 JSON 字符串。两种形状都收：本插件的 {answers:[{turn?,text}]}，或本仓适配器的 {answers:[string], answerTurns:[number]}；可选 streaming / complete / pendingTurn / nextTurn / composerText。缺 turn 时按「提交后新增的气泡」定位本回合；缺完成信号时按连续相同读取判定。",
+  "//composerSelector": "输入框的 CSS 选择器，只用于 orca fill --selector；没有就不允许提交（绝不猜）。",
+  "//conversationRegex": "从 URL 取会话标识的正则（第一个捕获组）；会话被切走时拒绝继续收集。",
+  "members": {
+    "hark": {
+      "label": "Hark",
+      "composerSelector": "textarea[data-testid=\"chat-input\"]",
+      "conversationRegex": "",
+      "readExpressionFile": "readers/hark.read.js"
+    },
+    "muse": {
+      "label": "Muse网页",
+      "composerSelector": "textarea",
+      "conversationRegex": "/thread/(?<conversation>[^/?#]+)",
+      "readExpression": "(() => {\n  const items = [...document.querySelectorAll('[data-message-item]')]\n  const role = (el) => el.getAttribute('data-message-role')\n  // The newest user bubble carries two measured status surfaces of its own: a\n  // [role=status] line (\"仍在发送中\") and, when delivery fails, a [role=alert]\n  // (\"未确认送达\"). Both are chrome, not what was typed, so both are removed.\n  const chromeOf = (el) => [...el.querySelectorAll('[role=alert],[role=status]')].map((n) => (n.innerText || '').trim()).filter(Boolean)\n  const clean = (el) => {\n    let t = (el.innerText || '').trim()\n    for (const c of chromeOf(el)) { t = t.split(c).join('') }\n    t = t.replace(/^(你|你说)\\s*[:：]\\s*/i, '').trim()\n    return t\n  }\n  const turns = []\n  const answers = []\n  // An answer belongs to the user turn that precedes it in document order: the\n  // page gives no per-answer turn attribute, so the ordered pairing is the\n  // evidence - and an answer with no user turn before it is dropped, never\n  // attributed to turn 0.\n  const answerTurns = []\n  let current = -1\n  for (const item of items) {\n    if (role(item) === 'user') { turns.push(clean(item)); current += 1; continue }\n    if (role(item) === 'assistant') {\n      const text = (item.innerText || '').trim()\n      if (text === '' || current < 0) continue\n      answers.push({ text })\n      answerTurns.push(current)\n    }\n  }\n  const users = items.filter((el) => role(el) === 'user')\n  const newest = users.length ? users[users.length - 1] : null\n  let deliveryError = null\n  let sending = null\n  if (newest) {\n    const alerts = [...newest.querySelectorAll('[role=alert]')].map((n) => (n.innerText || '').trim()).filter(Boolean)\n    if (alerts.length) deliveryError = alerts[0]\n    const statuses = [...newest.querySelectorAll('[role=status]')].map((n) => (n.innerText || '').trim()).filter(Boolean)\n    sending = statuses.length > 0 ? true : null\n  }\n  const composer = document.querySelector('textarea')\n  return JSON.stringify({ turns: turns, answers: answers, answerTurns: answerTurns, composerText: composer ? composer.value : null, streaming: null, complete: null, pendingTurn: sending, deliveryError: deliveryError })\n})()",
+      "sendControlSelector": "button[aria-label=\"发送\"]"
+    },
+    "claude": {
+      "label": "Claude",
+      "composerSelector": "div[data-testid=\"chat-input\"]",
+      "conversationRegex": "/chat/(?<conversation>[^/?#]+)",
+      "readExpressionFile": "readers/claude.read.js"
+    },
+    "gpt": {
+      "label": "gpt",
+      "composerSelector": "div[role=\"textbox\"][aria-label=\"询问 ChatGPT\"]",
+      "conversationRegex": "/c/(?<conversation>[^/?#]+)",
+      "readExpression": "",
+      "readExpressionFile": "readers/gpt.read.js"
+    },
+    "dot": {
+      "label": "Dot",
+      "composerSelector": "div[role=\"textbox\"][aria-label=\"消息\"]",
+      "conversationRegex": "/dots/(?<conversation>[^/?#]+)",
+      "readExpressionFile": "readers/dot.read.js"
+    },
+    "doubao": {
+      "label": "豆包",
+      "composerSelector": "div.tiptap.ProseMirror",
+      "conversationRegex": "/chat/(?<conversation>[^/?#]+)",
+      "readExpressionFile": "readers/doubao.read.js"
+    },
+    "deepseek": {
+      "label": "DeepSeek",
+      "composerSelector": "textarea[placeholder^=\"给 DeepSeek 发送消息\"]",
+      "conversationRegex": "/a/chat/s/(?<conversation>[^/?#]+)",
+      "readExpressionFile": "readers/deepseek.read.js"
+    },
+    "gemini": {
+      "label": "Gemini",
+      "composerSelector": "div[role=\"textbox\"][aria-label=\"为 Gemini 输入提示\"]",
+      "conversationRegex": "/app/(?<conversation>[^/?#]+)",
+      "readExpressionFile": "readers/gemini.read.js"
+    }
+  }
+}

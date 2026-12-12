@@ -1,0 +1,1219 @@
+<!doctype html>
+<html lang="zh-CN" class="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>群聊中控台</title>
+<style>
+  :root {
+    --gcs-bg: #f7f7f8;
+    --gcs-panel: #ffffff;
+    --gcs-line: #e2e2e6;
+    --gcs-text: #1d1d20;
+    --gcs-muted: #6b6b74;
+    --gcs-accent: #2f6feb;
+    --gcs-accent-soft: #e8f0fe;
+    --gcs-ok: #18794e;
+    --gcs-ok-soft: #e6f5ec;
+    --gcs-warn: #9a5b00;
+    --gcs-warn-soft: #fdf1de;
+    --gcs-bad: #b32424;
+    --gcs-bad-soft: #fdeaea;
+  }
+  html.dark {
+    --gcs-bg: #1b1c1f;
+    --gcs-panel: #232428;
+    --gcs-line: #34363c;
+    --gcs-text: #e8e8ea;
+    --gcs-muted: #9a9aa3;
+    --gcs-accent: #6da2ff;
+    --gcs-accent-soft: #1f2b41;
+    --gcs-ok: #6ddba0;
+    --gcs-ok-soft: #172a20;
+    --gcs-warn: #f0bb62;
+    --gcs-warn-soft: #33280f;
+    --gcs-bad: #ff8a8a;
+    --gcs-bad-soft: #3a1d1d;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; }
+  body {
+    background: var(--gcs-bg);
+    color: var(--gcs-text);
+    font: 12px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    display: flex;
+    flex-direction: column;
+    min-width: 240px;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 8px 10px 6px;
+    border-bottom: 1px solid var(--gcs-line);
+    flex: 0 0 auto;
+  }
+  header h1 { font-size: 13px; font-weight: 600; margin: 0; letter-spacing: 0.02em; }
+  header .head-actions { display: flex; gap: 4px; align-items: center; }
+  button {
+    font: inherit;
+    color: var(--gcs-text);
+    background: var(--gcs-panel);
+    border: 1px solid var(--gcs-line);
+    border-radius: 5px;
+    padding: 3px 7px;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--gcs-accent); color: var(--gcs-accent); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  button.primary {
+    background: var(--gcs-accent);
+    border-color: var(--gcs-accent);
+    color: #fff;
+    font-weight: 600;
+  }
+  button.primary:hover:not(:disabled) { color: #fff; filter: brightness(1.08); }
+  button.ghost { background: transparent; border-color: transparent; color: var(--gcs-muted); }
+  button.ghost:hover { color: var(--gcs-accent); }
+
+  /* One collapsible status section: a compact header that stays put, and a plain
+     read-only line per selected member. No pills, no timestamps, no controls
+     inside the list, and it never grows into the mention chips below it. */
+  .status { flex: 0 0 auto; border-bottom: 1px solid var(--gcs-line); }
+  .status-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 5px 10px;
+    background: transparent;
+    border: 0;
+    color: var(--gcs-muted);
+    font: inherit;
+    font-size: 11px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .status-head:hover { color: var(--gcs-accent); }
+  .status-head:focus-visible { outline: 1px solid var(--gcs-accent); outline-offset: -1px; }
+  .status-head .chev { display: inline-block; width: 9px; transition: transform 120ms ease; }
+  .status-head[aria-expanded="true"] .chev { transform: rotate(90deg); }
+  .status-head .title { font-weight: 600; color: var(--gcs-text); }
+  .status-head .summary { margin-left: auto; }
+  .status-list {
+    margin: 0;
+    padding: 0 10px 5px;
+    list-style: none;
+    /* Room for the eight member lines plus the two bridge/relay lines, so the whole
+       readiness list is readable at once; anything longer still scrolls. */
+    max-height: 200px;
+    overflow-y: auto;
+  }
+  .status-list[hidden] { display: none; }
+  .status-list li {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 18px;
+    font-size: 11px;
+  }
+  .status-list li .who { font-weight: 600; }
+  .status-list li.bad { color: var(--gcs-bad); }
+  .status-list li.warn { color: var(--gcs-warn); }
+  .status-list li.diag { color: var(--gcs-muted); }
+  .member { display: flex; align-items: baseline; gap: 6px; padding: 2px 0; min-width: 0; }
+  .member .name { font-weight: 600; flex: 0 0 auto; }
+  .member .state { flex: 0 0 auto; }
+  .member .detail {
+    color: var(--gcs-muted);
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .bridge-line {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    color: var(--gcs-muted);
+    padding-top: 4px;
+    flex-wrap: wrap;
+  }
+  .tag {
+    border: 1px solid var(--gcs-line);
+    border-radius: 999px;
+    padding: 0 6px;
+    font-size: 11px;
+    line-height: 16px;
+    white-space: nowrap;
+  }
+  .tag.ok { color: var(--gcs-ok); border-color: var(--gcs-ok); background: var(--gcs-ok-soft); }
+  .tag.warn { color: var(--gcs-warn); border-color: var(--gcs-warn); background: var(--gcs-warn-soft); }
+  .tag.bad { color: var(--gcs-bad); border-color: var(--gcs-bad); background: var(--gcs-bad-soft); }
+  .tag.accent { color: var(--gcs-accent); border-color: var(--gcs-accent); background: var(--gcs-accent-soft); }
+  .tag.mute { color: var(--gcs-muted); }
+
+  .roster { flex: 0 0 auto; padding: 6px 10px; border-bottom: 1px solid var(--gcs-line); position: sticky; top: 0; z-index: 2; background: var(--gcs-bg); }
+  .roster-head { display: flex; justify-content: space-between; align-items: baseline; color: var(--gcs-muted); font-size: 11px; margin-bottom: 4px; }
+  /* Every chip keeps the same box in every state, and the row keeps its own
+     height: selecting, probing or a status change below never moves or reflows
+     the picker, and no chip is ever re-created with a different size. */
+  .rchips { display: flex; gap: 4px; flex-wrap: wrap; align-content: flex-start; min-height: 46px; }
+  .rchip {
+    flex: 0 0 auto;
+    min-width: 44px;
+    height: 20px;
+    line-height: 18px;
+    border: 1px solid var(--gcs-line);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--gcs-muted);
+    padding: 0 7px;
+    font-size: 11px;
+    cursor: pointer;
+    box-sizing: border-box;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .rchip.on { border-color: var(--gcs-accent); color: var(--gcs-accent); background: var(--gcs-accent-soft); }
+  .rchip.bound::after { content: "●"; margin-left: 3px; font-size: 8px; color: var(--gcs-ok); }
+  .rchip.draft::after { content: "✎"; margin-left: 3px; font-size: 9px; color: var(--gcs-warn); }
+
+  .compose { flex: 0 0 auto; padding: 6px 10px 8px; border-bottom: 1px solid var(--gcs-line); }
+  .chips { display: flex; gap: 4px; margin-bottom: 5px; flex-wrap: wrap; }
+  .chip {
+    border: 1px solid var(--gcs-line);
+    border-radius: 999px;
+    background: var(--gcs-panel);
+    padding: 1px 8px;
+    font-size: 11px;
+    cursor: pointer;
+    color: var(--gcs-text);
+  }
+  .chip:hover { border-color: var(--gcs-accent); color: var(--gcs-accent); }
+  .chip.on { border-color: var(--gcs-accent); color: var(--gcs-accent); background: var(--gcs-accent-soft); }
+  textarea {
+    width: 100%;
+    resize: none;
+    font: inherit;
+    color: var(--gcs-text);
+    background: var(--gcs-panel);
+    border: 1px solid var(--gcs-line);
+    border-radius: 6px;
+    padding: 6px 7px;
+    min-height: 52px;
+    max-height: 120px;
+    outline: none;
+  }
+  textarea:focus { border-color: var(--gcs-accent); }
+  .compose-foot { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-top: 4px; }
+  .hint { color: var(--gcs-muted); font-size: 11px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+  .notice { flex: 0 0 auto; padding: 0 10px; }
+  .notice .row {
+    margin: 6px 0 0;
+    border-radius: 6px;
+    padding: 5px 7px;
+    border: 1px solid transparent;
+    overflow-wrap: anywhere;
+  }
+  .notice .row.bad { color: var(--gcs-bad); background: var(--gcs-bad-soft); border-color: var(--gcs-bad); }
+  .notice .row.warn { color: var(--gcs-warn); background: var(--gcs-warn-soft); border-color: var(--gcs-warn); }
+  .notice .row.ok { color: var(--gcs-ok); background: var(--gcs-ok-soft); border-color: var(--gcs-ok); }
+  .notice .row .clear-actions { display: flex; gap: 6px; margin-top: 5px; }
+
+  .turns { flex: 1 1 auto; overflow-y: auto; padding: 8px 10px 14px; }
+  .empty { color: var(--gcs-muted); padding: 14px 2px; text-align: center; }
+  .turn {
+    border: 1px solid var(--gcs-line);
+    border-radius: 8px;
+    background: var(--gcs-panel);
+    padding: 6px 8px;
+    margin-bottom: 8px;
+  }
+  .turn-head { display: flex; gap: 6px; align-items: baseline; color: var(--gcs-muted); font-size: 11px; }
+  .turn-head .ids { margin-left: auto; font-variant-numeric: tabular-nums; }
+  .turn-body {
+    margin: 3px 0 5px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 88px;
+    overflow: hidden;
+  }
+  .row { border-top: 1px dashed var(--gcs-line); padding-top: 5px; margin-top: 5px; }
+  .row-head { display: flex; gap: 5px; align-items: center; min-width: 0; }
+  .row-head .who { font-weight: 600; flex: 0 0 auto; }
+  .row-head .why { color: var(--gcs-muted); flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+  .reply {
+    margin-top: 4px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: var(--gcs-bg);
+    border-radius: 5px;
+    padding: 4px 6px;
+    max-height: 190px;
+    overflow-y: auto;
+  }
+  .err { margin-top: 3px; color: var(--gcs-bad); overflow-wrap: anywhere; font-size: 11px; }
+  .err.soft { color: var(--gcs-warn); }
+  /* A page bubble the operator pointed at: its own labelled block, never merged into
+     the row's answer, so the row's attribution stays exactly what it was. */
+  .supplement {
+    margin-top: 5px;
+    border-left: 2px solid var(--gcs-accent);
+    background: var(--gcs-accent-soft);
+    border-radius: 0 5px 5px 0;
+    padding: 4px 6px;
+  }
+  .supplement .supp-tag {
+    display: block;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--gcs-accent);
+    margin-bottom: 2px;
+  }
+  .supplement .supp-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .supplement .supp-where { color: var(--gcs-muted); font-size: 11px; margin-top: 2px; }
+  .meta { color: var(--gcs-muted); font-size: 11px; margin-top: 2px; }
+  .spin { display: inline-block; animation: blip 1s ease-in-out infinite; }
+  @keyframes blip { 0%,100% { opacity: 0.35; } 50% { opacity: 1; } }
+</style>
+</head>
+<body>
+  <header>
+    <h1>群聊中控台</h1>
+    <div class="head-actions">
+      <button id="probe" title="重新探测 Hark 与 Muse网页 的标签页">探测</button>
+      <button id="reconcile" title="只读核对最新一条群消息里未能证实投递的成员：不点击、不重发">核对</button>
+      <button id="clear" class="ghost" title="清理本面板的聊天记录（只清本地记录，不动任何网页）">清理记录</button>
+    </div>
+  </header>
+
+  <!-- The one destructive control explains its own scope before it does anything. -->
+  <section class="notice" id="clear-confirm" hidden="hidden">
+    <div class="row warn">
+      <div>清理这里记录的 <b id="clear-count">0</b> 条群消息？只删除<b>本面板在本机保存的记录</b>，不动任何成员网页、不动成员勾选与设置；清理后这些结果无法再从这个面板查看。</div>
+      <div class="clear-actions">
+        <button id="clear-cancel" class="ghost">取消</button>
+        <button id="clear-do">确认清理</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="roster">
+    <div class="roster-head">
+      <span>成员（勾选后才可以 @）</span>
+      <span id="roster-summary"></span>
+    </div>
+    <div class="rchips" id="roster-chips"></div>
+  </section>
+  <section class="status" id="status">
+    <button class="status-head" id="status-toggle" type="button" aria-expanded="false" aria-controls="status-list" title="展开或收起成员状态">
+      <span class="chev" aria-hidden="true">▸</span>
+      <span class="title">成员状态</span>
+      <span class="summary" id="status-summary"></span>
+    </button>
+    <ul class="status-list" id="status-list" aria-live="polite" hidden="hidden"></ul>
+  </section>
+
+
+  <section class="compose">
+    <div class="chips" id="chips"></div>
+    <textarea id="input" rows="3" placeholder="以 @Hark / @Muse / @全体 开头，回车发送，Shift+回车换行"></textarea>
+    <div class="compose-foot">
+      <span class="hint" id="hint">Enter 发送 · Shift+Enter 换行</span>
+      <button id="send" class="primary">发送</button>
+    </div>
+  </section>
+
+  <section class="notice" id="notice" aria-live="polite"></section>
+  <section class="turns" id="turns" aria-live="polite"></section>
+
+<script>
+;(() => {
+  'use strict'
+
+  var api = window.orca
+  var ALL_TOKEN = '@全体'
+  var STATE_TEXT = {
+    queued: ['排队', 'mute'],
+    submitting: ['绑定中', 'accent'],
+    waiting: ['等待', 'accent'],
+    complete: ['完成', 'ok'],
+    blocked: ['阻断', 'warn'],
+    error: ['失败', 'bad'],
+    skipped: ['跳过', 'mute']
+  }
+  // Codes that are NOT a failure of the send: the message was delivered, and what is
+  // missing is the page's own answer or its attribution. They read as one honest
+  // state instead of a generic 失败.
+  var DELIVERED_UNPROVEN = {
+    attribution_ambiguous: ['已送达·归属待确认', 'warn'],
+    delivered_no_answer: ['已送达·暂无回答', 'warn'],
+    answer_still_generating: ['已送达·生成中', 'accent'],
+    prior_turn_unanswered: ['未发送·当时页面在生成', 'warn'],
+    page_busy: ['未发送·页面在生成', 'warn']
+  }
+  var REASON_TEXT = {
+    binding_tab: '正在绑定该成员的标签页',
+    submitted: '已提交，等待应答',
+    waiting_for_turn_answer: '等待本回合的回答',
+    waiting_for_stability: '等待稳定：连续相同读取',
+    page_reports_streaming: '页面仍在生成',
+    page_reports_incomplete: '页面报告未完成',
+    page_reports_pending_turn: '页面报告回合未产出',
+    answer_echoes_question: '只读到原消息回显',
+    page_signal_same_turn: '页面完成信号 + 本回合回答',
+    quiescence_same_turn: '连续相同读取 + 本回合回答',
+    live_writes_disabled: '实写未开启',
+    tab_not_bound: '未绑定标签页',
+    tab_moved: '标签页已离开该前缀',
+    draft_present: '输入框里有草稿，未覆盖',
+    conversation_changed: '会话已改变',
+    turn_advanced_without_answer: '出现更晚回合却无我方回答',
+    deadline_exceeded: '超过等待上限',
+    bridge_no_reply: '桥未应答',
+    bridge_disabled: '桥未启用',
+    bridge_not_configured: '未配置桥脚本',
+    workspace_not_configured: '未配置工作区',
+    page_model_unavailable: '页面读取无模型',
+    member_not_selected: '该成员未被勾选',
+    empty_roster: '还没有勾选成员',
+    composer_not_configured: '该成员未配置输入框选择器',
+    bridge_not_ready: '桥进程未就绪',
+    read_expression_not_configured: '该成员还没有读取表达式',
+    member_config_missing: '缺少该成员的配置',
+    relay_module_missing: '找不到已校验的浏览器绑定',
+    tab_ambiguous: '多个标签页匹配该前缀',
+    bridge_bad_reply: '桥回复格式不对',
+    bridge_refused: '桥拒绝了该调用',
+    interrupted_by_reload: '重启中断，未重发',
+    not_probed: '尚未探测绑定',
+    probe_failed: '探测得不到结果',
+    awaiting_delivery_proof: '等待证实这次投递',
+    delivery_unconfirmed: '投递未证实',
+    delivered_no_answer: '已送达，页面没有给出回答',
+    answer_still_generating: '已送达，回答仍在生成',
+    reconciled_same_turn: '只读核对：本回合唯一且有配对回答',
+    attribution_ambiguous: '归属无法证明：上一问紧挨着且未回答',
+    prior_answered: '上一问已有回答，可以继续派发',
+    page_busy: '页面正在生成上一条内容',
+    page_still_generating: '页面仍在生成',
+    page_turn_pending: '页面这一回合还没产出',
+    page_idle: '页面空闲，可以派发'
+  }
+
+  var state = null
+  var busy = false
+  var notice = null
+  var composing = false
+  var clearArmed = false
+  var refreshTimer = null
+
+  var el = {
+    statusToggle: document.getElementById('status-toggle'),
+    statusSummary: document.getElementById('status-summary'),
+    statusList: document.getElementById('status-list'),
+    chips: document.getElementById('chips'),
+    rosterChips: document.getElementById('roster-chips'),
+    rosterSummary: document.getElementById('roster-summary'),
+    input: document.getElementById('input'),
+    hint: document.getElementById('hint'),
+    send: document.getElementById('send'),
+    probe: document.getElementById('probe'),
+    reconcile: document.getElementById('reconcile'),
+    clear: document.getElementById('clear'),
+    clearConfirm: document.getElementById('clear-confirm'),
+    clearCount: document.getElementById('clear-count'),
+    clearCancel: document.getElementById('clear-cancel'),
+    clearDo: document.getElementById('clear-do'),
+    notice: document.getElementById('notice'),
+    turns: document.getElementById('turns')
+  }
+
+  function esc(text) {
+    return String(text == null ? '' : text)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+  }
+
+  function clock(ts) {
+    if (!ts) return '—'
+    var d = new Date(ts)
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
+  }
+
+  function tag(text, tone) {
+    return '<span class="tag ' + (tone || 'mute') + '">' + esc(text) + '</span>'
+  }
+
+  function stateTag(value) {
+    var row = STATE_TEXT[value] || [value, 'mute']
+    return tag(row[0], row[1])
+  }
+
+  function reasonText(reason) {
+    if (!reason) return ''
+    return REASON_TEXT[reason] || reason
+  }
+
+  /**
+   * One concise status word for one selected member, from the readiness the worker
+   * derived from the live bridge configuration and the last verified binding. A
+   * member's finished row in some older card is history and is never read here.
+   */
+  function memberStatusText(member) {
+    var readiness = member.readiness || { state: 'unverified', reason: 'not_probed' }
+    if (readiness.state === 'ready') {
+      return { text: member.draft ? '就绪（有草稿）' : '就绪', tone: member.draft ? 'warn' : 'ok', full: member.url || '' }
+    }
+    if (readiness.state === 'paused') {
+      return { text: '已暂停：' + (reasonText(readiness.reason) || '当前不派发'), tone: 'warn', full: member.detail || '' }
+    }
+    if (readiness.state === 'unbound') {
+      return { text: '未绑定：' + (reasonText(readiness.reason) || '找不到该成员的标签页'), tone: 'warn', full: member.detail || '' }
+    }
+    if (readiness.state === 'unavailable') {
+      return { text: '不可用：' + (reasonText(readiness.reason) || '桥不可用'), tone: 'bad', full: member.detail || '' }
+    }
+    return { text: '尚未探测：' + (reasonText(readiness.reason) || '没有绑定结论'), tone: 'warn', full: member.detail || '' }
+  }
+
+  var lastStatusSignature = ''
+  var statusCollapsed = true
+  /** The worker did not answer the last state read: no readiness claim may be drawn. */
+  var stale = false
+
+  // A plain read-only information list: exactly one line per selected member, no
+  // pills, no timestamps and no controls, each line ellipsised with its full text
+  // on hover. Bridge and relay facts follow as their own muted lines.
+  function renderStatus() {
+    if (stale) {
+      if (lastStatusSignature !== 'stale') {
+        lastStatusSignature = 'stale'
+        el.statusList.innerHTML = '<li class="bad">读不到当前状态：不显示成员就绪结论。</li>'
+      }
+      el.statusSummary.textContent = '状态未知（worker 未响应）'
+      return
+    }
+    var members = selectedMembers()
+    var bridge = state && state.bridge ? state.bridge : null
+    var linkage = state && state.linkage ? state.linkage : null
+    var lines = members.map(function (member) {
+      var status = memberStatusText(member)
+      return { text: member.label + ' · ' + status.text, tone: status.tone, full: status.full }
+    })
+    // Ready and paused are counted separately, and a binding alone is never
+    // reported as if it were readiness.
+    var counts = { ready: 0, paused: 0, unavailable: 0, unbound: 0, unverified: 0 }
+    members.forEach(function (member) {
+      var key = member.readiness ? member.readiness.state : 'unverified'
+      counts[key] = (counts[key] || 0) + 1
+    })
+    var parts = ['就绪 ' + counts.ready + '/' + members.length]
+    if (counts.paused) parts.push('已暂停 ' + counts.paused)
+    if (counts.unavailable) parts.push('不可用 ' + counts.unavailable)
+    if (counts.unbound) parts.push('未绑定 ' + counts.unbound)
+    if (counts.unverified) parts.push('未探测 ' + counts.unverified)
+    var diagnostics = []
+    if (bridge) {
+      var proc = bridge.transport && bridge.transport.running ? '进程在跑' : '进程未起'
+      diagnostics.push({
+        text: '桥 · ' + (bridge.enabled ? (bridge.scriptConfigured ? '已配置' : '缺脚本') : '未启用') +
+          ' · ' + (bridge.liveWrites ? '实写开启' : '实写关闭') + ' · ' + proc,
+        tone: bridge.enabled && bridge.scriptConfigured ? '' : 'warn',
+        full: bridge.scriptPath || ''
+      })
+    }
+    if (linkage) {
+      diagnostics.push({
+        text: '中转台 · ' + (linkage.workspaceName || linkage.workspaceId || '未配置工作区') +
+          ' · bot ' + (linkage.botId ? linkage.botId.slice(0, 8) : '未配置') +
+          (linkage.botVerified ? '（已核验）' : '（未核验）'),
+        tone: linkage.workspaceName ? '' : 'warn',
+        full: (linkage.workspacePath || '') + ' ' + (linkage.note || '')
+      })
+    }
+    el.statusSummary.textContent = members.length === 0 ? '未选成员' : parts.join(' · ')
+    var signature = JSON.stringify(lines.concat(diagnostics.map(function (d) { return { text: d.text, tone: d.tone } })))
+    if (signature === lastStatusSignature) return
+    lastStatusSignature = signature
+    var html = lines
+      .map(function (line) {
+        return '<li class="' + (line.tone || '') + '" title="' + esc(line.full || line.text) + '">' + esc(line.text) + '</li>'
+      })
+      .join('')
+    html += diagnostics
+      .map(function (line) {
+        return '<li class="diag ' + (line.tone || '') + '" title="' + esc(line.full || line.text) + '">' + esc(line.text) + '</li>'
+      })
+      .join('')
+    el.statusList.innerHTML = html
+  }
+
+  // The fold is a plugin setting, so it survives a reload and both modes are
+  // driven by real state rather than by a local variable.
+  function applyStatusCollapsed(collapsed) {
+    statusCollapsed = collapsed
+    el.statusToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true')
+    if (collapsed) el.statusList.setAttribute('hidden', 'hidden')
+    else el.statusList.removeAttribute('hidden')
+  }
+
+  function setStatusCollapsed(collapsed) {
+    applyStatusCollapsed(collapsed)
+    void api.plugin
+      .request('group.configure', { patch: { 'ui.statusCollapsed': collapsed } })
+      .then(function (answer) { apply(answer.state) })
+      .catch(function () { applyStatusCollapsed(!collapsed) })
+  }
+  function chipPrefix() {
+    var value = el.input.value
+    var match = /^\s*(@\S+\s*)+/.exec(value)
+    return match ? match[0] : ''
+  }
+
+  function selectedMembers() {
+    var members = state && state.members ? state.members : []
+    return members.filter(function (member) { return member.selected })
+  }
+
+  var lastRosterSignature = ''
+
+  // A chip is only rebuilt when what it says actually changed, so a state update
+  // from a probe or a member's progress never detaches the chip being clicked.
+  function renderRoster() {
+    var members = state && state.members ? state.members : []
+    if (!members.length) {
+      if (lastRosterSignature !== '') {
+        el.rosterChips.innerHTML = ''
+        el.rosterSummary.textContent = ''
+        lastRosterSignature = ''
+      }
+      return
+    }
+    var signature = members
+      .map(function (m) { return m.member + (m.selected ? '1' : '0') + (m.bound ? '1' : '0') + (m.draft ? '1' : '0') })
+      .join('|')
+    var selected = members.filter(function (member) { return member.selected }).length
+    var bound = members.filter(function (member) { return member.selected && member.bound }).length
+    el.rosterSummary.textContent = '已选 ' + selected + ' · 已绑定 ' + bound + '/' + selected
+    if (signature === lastRosterSignature) return
+    lastRosterSignature = signature
+    var focused = document.activeElement && document.activeElement.getAttribute ? document.activeElement.getAttribute('data-roster') : null
+    el.rosterChips.innerHTML = members
+      .map(function (member) {
+        var cls = 'rchip' + (member.selected ? ' on' : '') + (member.bound ? ' bound' : '') + (member.draft ? ' draft' : '')
+        return '<button class="' + cls + '" data-roster="' + esc(member.member) + '" title="' + esc(member.urlPrefix) + '">' + esc(member.label) + '</button>'
+      })
+      .join('')
+    if (focused) {
+      var again = el.rosterChips.querySelector('[data-roster="' + focused + '"]')
+      if (again) again.focus()
+    }
+  }
+
+  var lastChipSignature = ''
+
+  function renderChips() {
+    var prefix = chipPrefix()
+    var chips = selectedMembers().map(function (member) {
+      return { token: member.token, label: member.token }
+    })
+    chips.push({ token: ALL_TOKEN, label: ALL_TOKEN })
+    var signature = chips.map(function (chip) {
+      return chip.token + (prefix.indexOf(chip.token) >= 0 ? '1' : '0')
+    }).join('|')
+    if (signature === lastChipSignature) return
+    lastChipSignature = signature
+    el.chips.innerHTML = chips.map(function (chip) {
+      var on = prefix.indexOf(chip.token) >= 0
+      return '<button class="chip' + (on ? ' on' : '') + '" data-chip="' + esc(chip.token) + '">' + esc(chip.label) + '</button>'
+    }).join('')
+  }
+
+  function renderNotice() {
+    if (!notice) {
+      el.notice.innerHTML = ''
+      return
+    }
+    el.notice.innerHTML = '<div class="row ' + (notice.tone || 'warn') + '">' + esc(notice.text) + '</div>'
+  }
+
+  // ---- the history list: keyed, incremental, and scroll-stable ---------------
+  //
+  // Replacing the whole list on every state change throws the operator out of the
+  // history they are reading: a scroll container whose children are all replaced
+  // jumps back to the top. So one card is ONE node keyed by its turn id, one member
+  // row is ONE node keyed by its member, and a node is only rewritten when its own
+  // content actually changed - an unchanged poll writes nothing at all. Before the
+  // list is touched, the first card the operator can see and its distance from the
+  // container's top edge are measured, and the scroll position is corrected
+  // afterwards, so that same row stays where it was on screen even when a card
+  // above grows, shrinks, or a brand-new card appears. A list already at the very
+  // top stays at the top.
+  function rowParts(row) {
+    var code = row.errorCode || row.reason
+    var delivered = row.state === 'error' ? DELIVERED_UNPROVEN[code] : null
+    return {
+      label: row.label,
+      state: row.state,
+      // A delivered-but-unproven row keeps its own honest words instead of 失败.
+      stateText: delivered ? delivered[0] : null,
+      stateTone: delivered ? delivered[1] : null,
+      reply: row.state === 'complete' && row.replyText ? row.replyText : '',
+      problem:
+        row.state === 'error' || row.state === 'blocked'
+          ? row.errorMessage || reasonText(row.reason) || ''
+          : '',
+      // A page bubble the operator pointed at: drawn apart from the row's own answer.
+      supplement: row.supplement ? row.supplement.text : '',
+      supplementSource: row.supplement ? row.supplement.source : '',
+      refresh: row.state === 'waiting' || row.state === 'submitting',
+      // A dispatch that provably never reached the page may be sent once, by hand.
+      retry: row.state === 'error' && (code === 'prior_turn_unanswered' || code === 'page_busy')
+    }
+  }
+
+  function rowSignature(row) {
+    var parts = rowParts(row)
+    return JSON.stringify([
+      parts.label,
+      parts.state,
+      parts.stateText,
+      parts.reply,
+      parts.problem,
+      parts.supplement,
+      parts.supplementSource,
+      parts.refresh,
+      parts.retry
+    ])
+  }
+
+  // One response row per targeted AI, inside the ONE card of that send. A normal
+  // success row is just its name, its status and the answer: no read counter and
+  // no technical completion reason. Technical detail only appears when something
+  // went wrong, where it is actionable.
+  function rowHtml(row) {
+    var parts = rowParts(row)
+    var tagHtml = parts.stateText ? tag(parts.stateText, parts.stateTone) : stateTag(parts.state)
+    var html =
+      '<div class="row-head"><span class="who">' + esc(parts.label) + '</span>' + tagHtml + '</div>'
+    if (parts.refresh) html += '<button class="ghost" data-refresh="' + esc(row.member) + '">刷新</button>'
+    if (parts.retry) html += '<button class="ghost" data-retry="' + esc(row.member) + '">补发</button>'
+    if (parts.reply) html += '<div class="reply">' + esc(parts.reply) + '</div>'
+    if (parts.problem) {
+      html +=
+        '<div class="err' + (parts.stateTone === 'warn' ? ' soft' : '') + '" title="' + esc(parts.problem) + '">' + esc(parts.problem) + '</div>'
+    }
+    if (parts.supplement) {
+      html +=
+        '<div class="supplement" data-supplement="' + esc(row.member) + '">' +
+        '<span class="supp-tag">网页补录 · 后续追问后出现</span>' +
+        '<div class="supp-text">' + esc(parts.supplement) + '</div>' +
+        '<div class="supp-where">' + esc(parts.supplementSource) + '</div>' +
+        '</div>'
+    }
+    return html
+  }
+
+  function patchRow(node, row) {
+    var signature = rowSignature(row)
+    if (node.getAttribute('data-signature') === signature) return false
+    node.setAttribute('data-signature', signature)
+    node.innerHTML = rowHtml(row)
+    return true
+  }
+
+  function cardSignature(turn) {
+    return JSON.stringify([
+      turn.createdAt,
+      turn.body,
+      turn.members.map(function (row) { return row.member + '=' + rowSignature(row) })
+    ])
+  }
+
+  function rowNodeOf(card, member) {
+    for (var i = 2; i < card.children.length; i += 1) {
+      if (card.children[i].getAttribute('data-row') === member) return card.children[i]
+    }
+    return null
+  }
+
+  function patchCard(node, turn) {
+    var signature = cardSignature(turn)
+    if (node.getAttribute('data-signature') === signature) return false
+    node.setAttribute('data-signature', signature)
+    var head = node.children[0]
+    var body = node.children[1]
+    var wait = turn.members.some(function (row) {
+      return row.state === 'waiting' || row.state === 'submitting' || row.state === 'queued'
+    })
+    var headHtml =
+      '<span>' + esc(clock(turn.createdAt)) + '</span>' +
+      '<span>' + esc(turn.members.map(function (row) { return row.label }).join(' + ')) + '</span>' +
+      (wait ? '<span class="spin">●</span>' : '')
+    if (head.innerHTML !== headHtml) head.innerHTML = headHtml
+    var bodyHtml = esc(turn.body)
+    if (body.innerHTML !== bodyHtml) body.innerHTML = bodyHtml
+    // Member rows keep their own nodes: a row is re-created only if the turn no
+    // longer has it, and rewritten only when its own content changed.
+    var kept = {}
+    turn.members.forEach(function (row) { kept[row.member] = true })
+    Array.prototype.slice.call(node.querySelectorAll('[data-row]')).forEach(function (old) {
+      if (!kept[old.getAttribute('data-row')]) node.removeChild(old)
+    })
+    var wanted = turn.members.map(function (row) {
+      var existing = rowNodeOf(node, row.member)
+      if (existing) {
+        patchRow(existing, row)
+        return existing
+      }
+      var fresh = document.createElement('div')
+      fresh.className = 'row'
+      fresh.setAttribute('data-row', row.member)
+      patchRow(fresh, row)
+      return fresh
+    })
+    var reference = node.children[2] || null
+    wanted.forEach(function (rowNode) {
+      if (reference === rowNode) {
+        reference = rowNode.nextSibling
+        return
+      }
+      node.insertBefore(rowNode, reference)
+    })
+    return true
+  }
+
+  function buildCard(turn) {
+    var node = document.createElement('div')
+    node.className = 'turn'
+    node.setAttribute('data-turn', turn.id)
+    var head = document.createElement('div')
+    head.className = 'turn-head'
+    var body = document.createElement('div')
+    body.className = 'turn-body'
+    node.appendChild(head)
+    node.appendChild(body)
+    patchCard(node, turn)
+    return node
+  }
+
+  function findCard(box, id) {
+    var cards = box.querySelectorAll('[data-turn]')
+    for (var i = 0; i < cards.length; i += 1) {
+      if (cards[i].getAttribute('data-turn') === id) return cards[i]
+    }
+    return null
+  }
+
+  /** The first card the operator can actually see, with the container top it sits at. */
+  function firstVisibleCard(box) {
+    var top = box.getBoundingClientRect().top + box.clientTop
+    var cards = box.querySelectorAll('[data-turn]')
+    for (var i = 0; i < cards.length; i += 1) {
+      var rect = cards[i].getBoundingClientRect()
+      if (rect.bottom > top + 1) {
+        return { id: cards[i].getAttribute('data-turn'), offset: rect.top - top }
+      }
+    }
+    return null
+  }
+
+  function restoreScroll(box, anchor) {
+    var card = findCard(box, anchor.id)
+    if (!card) return
+    var top = box.getBoundingClientRect().top + box.clientTop
+    var delta = card.getBoundingClientRect().top - top - anchor.offset
+    if (Math.abs(delta) >= 1) box.scrollTop += delta
+  }
+
+  function emptyTurns(box, kind) {
+    if (box.getAttribute('data-empty') === kind) return false
+    box.setAttribute('data-empty', kind)
+    box.innerHTML =
+      kind === 'stale'
+        ? '<div class="empty">worker 未响应：暂时没有可显示的结果。</div>'
+        : '<div class="empty">还没有群回合。用 @Hark / @Muse / @全体 开始第一句。</div>'
+    return true
+  }
+
+  function renderTurns() {
+    var box = el.turns
+    var turns = state && state.turns ? state.turns : []
+    if (stale && !state) {
+      emptyTurns(box, 'stale')
+      return false
+    }
+    // Measure first: this is the row the operator is reading right now.
+    var anchor = box.scrollTop > 0 ? firstVisibleCard(box) : null
+    var wrote = false
+    if (!turns.length) {
+      wrote = emptyTurns(box, 'none')
+    } else {
+      if (box.getAttribute('data-empty') !== 'list') {
+        box.setAttribute('data-empty', 'list')
+        box.innerHTML = ''
+        wrote = true
+      }
+      var known = {}
+      var reference = box.firstChild
+      turns.forEach(function (turn) {
+        known[turn.id] = true
+        var card = findCard(box, turn.id)
+        if (!card) {
+          card = buildCard(turn)
+          wrote = true
+        } else if (patchCard(card, turn)) {
+          wrote = true
+        }
+        if (reference === card) {
+          reference = card.nextSibling
+        } else {
+          box.insertBefore(card, reference)
+          wrote = true
+        }
+      })
+      Array.prototype.slice.call(box.querySelectorAll('[data-turn]')).forEach(function (card) {
+        if (known[card.getAttribute('data-turn')]) return
+        box.removeChild(card)
+        wrote = true
+      })
+    }
+    // Put the operator back exactly where they were; top stays top.
+    if (anchor) restoreScroll(box, anchor)
+    else if (wrote && box.scrollTop !== 0) box.scrollTop = 0
+    return wrote
+  }
+
+  function render() {
+    renderRoster()
+    renderStatus()
+    renderChips()
+    renderNotice()
+    renderTurns()
+    scheduleRefresh()
+    verifyBindings()
+  }
+
+  function hasWaiting() {
+    if (!state || !state.turns) return false
+    return state.turns.some(function (turn) {
+      return turn.members.some(function (row) {
+        return row.state === 'waiting' || row.state === 'submitting' || row.state === 'queued'
+      })
+    })
+  }
+
+  // One slow tick, only while something is genuinely waiting: no per-tick chats,
+  // and nothing at all once every member has settled.
+  function scheduleRefresh() {
+    if (refreshTimer) {
+      clearTimeout(refreshTimer)
+      refreshTimer = null
+    }
+    if (!hasWaiting()) return
+    refreshTimer = setTimeout(function () {
+      refreshTimer = null
+      void pullState(true)
+    }, 4000)
+  }
+
+  function apply(next) {
+    state = next
+    stale = false
+    if (typeof next.statusCollapsed === 'boolean') applyStatusCollapsed(next.statusCollapsed)
+    render()
+  }
+
+  async function pullState(quiet) {
+    if (!api || !api.plugin) {
+      el.hint.textContent = '框架未就绪：没有 window.orca'
+      stale = true
+      renderStatus()
+      return
+    }
+    try {
+      var next = await api.plugin.request('group.state')
+      apply(next)
+      if (!quiet) notice = null, renderNotice()
+    } catch (error) {
+      stale = true
+      notice = { tone: 'bad', text: '读取状态失败：' + (error && error.message ? error.message : String(error)) }
+      renderNotice()
+      renderStatus()
+    }
+  }
+
+  /**
+   * Readiness must come from the bridge as it is configured now, so a reload or a
+   * flip of `bridge.enabled` / `bridge.liveWrites` re-verifies the bindings once
+   * (read-only, no page write) instead of trusting what a previous run left behind.
+   */
+  var probeSignature = null
+  function verifyBindings() {
+    var bridge = state && state.bridge ? state.bridge : null
+    if (!api || !api.plugin || !bridge || !bridge.enabled) return
+    var signature = bridge.scriptConfigured + '|' + bridge.liveWrites + '|' + bridge.enabled
+    if (signature === probeSignature) return
+    probeSignature = signature
+    void api.plugin
+      .request('group.probe')
+      .then(function () {
+        return pullState(true)
+      })
+      .catch(function () {})
+  }
+
+  async function send() {
+    if (busy) return
+    var text = el.input.value
+    if (text.trim() === '') {
+      notice = { tone: 'warn', text: '消息为空：先写内容，再选 @Hark / @Muse / @全体。' }
+      renderNotice()
+      return
+    }
+    busy = true
+    el.send.disabled = true
+    el.hint.textContent = '发送中…'
+    try {
+      var clientTurnId = 'c' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+      var outcome = await api.plugin.request('group.send', { clientTurnId: clientTurnId, text: text })
+      if (!outcome.ok) {
+        notice = { tone: 'bad', text: outcome.message }
+      } else if (outcome.duplicateOf) {
+        notice = { tone: 'warn', text: '与最近的同一条消息相同，未重发（不自动重试）。' }
+        el.input.value = ''
+      } else {
+        notice = { tone: 'ok', text: '已记录群回合，成员结果各自异步返回。' }
+        el.input.value = ''
+      }
+    } catch (error) {
+      notice = { tone: 'bad', text: '发送失败：' + (error && error.message ? error.message : String(error)) }
+    } finally {
+      busy = false
+      el.send.disabled = false
+      el.hint.textContent = 'Enter 发送 · Shift+Enter 换行'
+      renderChips()
+      renderNotice()
+      await pullState(true)
+    }
+  }
+
+  function insertChip(token) {
+    var value = el.input.value
+    var prefix = chipPrefix()
+    var rest = value.slice(prefix.length)
+    var already = prefix.split(/\s+/).filter(Boolean).indexOf(token) >= 0
+    if (already) {
+      el.input.value = value
+    } else {
+      el.input.value = token + ' ' + prefix.replace(/^\s+/, '') + rest
+    }
+    el.input.focus()
+    el.input.setSelectionRange(el.input.value.length, el.input.value.length)
+    renderChips()
+  }
+
+  el.input.addEventListener('compositionstart', function () { composing = true })
+  el.input.addEventListener('compositionend', function () { composing = false })
+  el.input.addEventListener('input', function () {
+    renderChips()
+    el.input.style.height = 'auto'
+    el.input.style.height = Math.min(120, Math.max(52, el.input.scrollHeight)) + 'px'
+  })
+  el.input.addEventListener('keydown', function (event) {
+    if (event.key !== 'Enter') return
+    if (event.isComposing || composing || event.keyCode === 229) return
+    if (event.shiftKey) return
+    event.preventDefault()
+    void send()
+  })
+
+  el.send.addEventListener('click', function () { void send() })
+  // The whole status section folds as one unit; the choice survives a reload.
+  el.statusToggle.addEventListener('click', function () {
+    setStatusCollapsed(!statusCollapsed)
+  })
+  el.rosterChips.addEventListener('click', function (event) {
+    var chip = event.target.closest('[data-roster]')
+    if (!chip) return
+    var member = chip.getAttribute('data-roster')
+    var current = (state && state.roster ? state.roster : []).slice()
+    var at = current.indexOf(member)
+    if (at >= 0) current.splice(at, 1)
+    else current.push(member)
+    chip.disabled = true
+    void api.plugin
+      .request('group.roster', { members: current })
+      .then(function (answer) {
+        apply(answer.state)
+        notice = { tone: 'ok', text: '已更新成员勾选，共 ' + answer.state.roster.length + ' 个' }
+        renderNotice()
+      })
+      .catch(function (error) {
+        notice = { tone: 'bad', text: '更新成员失败：' + (error && error.message ? error.message : String(error)) }
+        renderNotice()
+      })
+  })
+  el.chips.addEventListener('click', function (event) {
+    var chip = event.target.closest('[data-chip]')
+    if (!chip) return
+    insertChip(chip.getAttribute('data-chip'))
+  })
+  el.turns.addEventListener('click', function (event) {
+    var retry = event.target.closest('[data-retry]')
+    if (retry) {
+      retry.disabled = true
+      notice = { tone: 'warn', text: '正在补发这一行（只发这一行、最多一次）…' }
+      renderNotice()
+      void api.plugin
+        .request('group.retry', { member: retry.getAttribute('data-retry') })
+        .then(function (answer) {
+          notice = answer.ok ? { tone: 'ok', text: answer.message } : { tone: 'warn', text: answer.message }
+          renderNotice()
+          return pullState(true)
+        })
+        .catch(function (error) {
+          notice = { tone: 'bad', text: '补发失败：' + (error && error.message ? error.message : String(error)) }
+          renderNotice()
+        })
+        .finally(function () { retry.disabled = false })
+      return
+    }
+    var button = event.target.closest('[data-refresh]')
+    if (!button) return
+    var member = button.getAttribute('data-refresh')
+    button.disabled = true
+    void api.plugin
+      .request('group.refresh', { member: member })
+      .then(function (answer) { apply(answer.state) })
+      .catch(function (error) {
+        notice = { tone: 'bad', text: '刷新失败：' + (error && error.message ? error.message : String(error)) }
+        renderNotice()
+      })
+  })
+  el.probe.addEventListener('click', function () {
+    el.probe.disabled = true
+    notice = { tone: 'warn', text: '正在探测两个成员的标签页…' }
+    renderNotice()
+    void api.plugin
+      .request('group.probe')
+      .then(function (result) {
+        notice = result.ok
+          ? { tone: 'ok', text: result.message }
+          : { tone: 'bad', text: '探测失败（' + (result.code || '未知') + '）：' + result.message }
+        renderNotice()
+        return pullState(true)
+      })
+      .catch(function (error) {
+        notice = { tone: 'bad', text: '探测失败：' + (error && error.message ? error.message : String(error)) }
+        renderNotice()
+      })
+      .finally(function () { el.probe.disabled = false })
+  })
+  // Read-only: it asks the pages once more what they prove about the newest send's
+  // unproven rows. No click, no Enter, no resend - and an older turn is never
+  // back-filled, so anything the page has moved past stays unproven.
+  el.reconcile && el.reconcile.addEventListener('click', function () {
+    el.reconcile.disabled = true
+    notice = { tone: 'warn', text: '正在只读核对最新一条群消息…' }
+    renderNotice()
+    void api.plugin
+      .request('group.reconcile')
+      .then(function (result) {
+        apply(result.state)
+        var withdrawn = result.resolved.filter(function (row) { return row.state !== 'complete' }).length
+        var gained = result.resolved.length - withdrawn
+        var refreshed = (result.refreshed || []).length
+        var blocked = (result.preflight || []).filter(function (row) { return row.blocked })
+        var gate = blocked.length === 0
+          ? ''
+          : '；下次派发：' + blocked.map(function (row) { return row.member + ' 被上一问挡住（' + reasonText(row.reason) + '）' }).join('、')
+        var extra = (withdrawn > 0 ? '、撤回 ' + withdrawn + ' 个无法证明归属的结论' : '') +
+          (refreshed > 0 ? '、按当前读取器重取 ' + refreshed + ' 条已完成的回答文本' : '') +
+          gate
+        notice = result.checked === 0
+          ? { tone: 'ok', text: refreshed > 0 ? '核对完成：重取了 ' + refreshed + ' 条回答文本。' : '没有需要核对的成员：最新一条群消息里没有未证实投递。' }
+          : result.unresolved.length === 0
+            ? {
+                tone: withdrawn > 0 ? 'warn' : 'ok',
+                text: '核对完成：已补全 ' + gained + ' 个' + extra + '。'
+              }
+            : { tone: 'warn', text: '核对完成：已补全 ' + gained + extra + '，仍无法证实 ' + result.unresolved.length + '（' + result.unresolved.map(function (row) { return row.member + ':' + reasonText(row.reason) }).join('、') + '）。' }
+        renderNotice()
+      })
+      .catch(function (error) {
+        notice = { tone: 'bad', text: '核对失败：' + (error && error.message ? error.message : String(error)) }
+        renderNotice()
+      })
+      .finally(function () { el.reconcile.disabled = false })
+  })
+  // A destructive control never acts on a second click of the same button: it opens
+  // one panel-local confirmation that says exactly what is removed and what is not,
+  // and cancelling leaves everything untouched.
+  function setClearConfirm(open) {
+    clearArmed = open
+    if (open) {
+      el.clearCount.textContent = String((state && state.turns ? state.turns.length : 0))
+      el.clearConfirm.removeAttribute('hidden')
+      el.clearCancel.focus()
+    } else {
+      el.clearConfirm.setAttribute('hidden', 'hidden')
+    }
+    el.clear.textContent = open ? '清理记录…' : '清理记录'
+  }
+
+  el.clear.addEventListener('click', function () {
+    setClearConfirm(!clearArmed)
+  })
+  el.clearCancel.addEventListener('click', function () {
+    setClearConfirm(false)
+    notice = { tone: 'ok', text: '已取消，记录没有任何改动。' }
+    renderNotice()
+  })
+  el.clearDo.addEventListener('click', function () {
+    el.clearDo.disabled = true
+    void api.plugin
+      .request('group.clear')
+      .then(function (answer) {
+        setClearConfirm(false)
+        if (answer.ok) {
+          notice = { tone: 'ok', text: '已清理 ' + answer.removed + ' 条本地面板记录；成员网页、勾选与设置都没有改动。' }
+          apply(answer.state)
+        } else {
+          notice = { tone: 'warn', text: answer.message }
+        }
+        renderNotice()
+        return pullState(true)
+      })
+      .catch(function (error) {
+        notice = { tone: 'bad', text: '清理失败：' + (error && error.message ? error.message : String(error)) }
+        renderNotice()
+      })
+      .finally(function () { el.clearDo.disabled = false })
+  })
+
+  if (api && api.on) {
+    api.on('theme', function () {
+      document.documentElement.classList.toggle('light', !document.documentElement.classList.contains('dark'))
+    })
+    api.plugin.on('group.changed', function (payload) {
+      if (payload && payload.state) apply(payload.state)
+    })
+  }
+
+  renderChips()
+  void pullState(false)
+})()
+</script>
+</body>
+</html>
