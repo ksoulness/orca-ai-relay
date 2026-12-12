@@ -10,20 +10,40 @@
   桥内部只用一个 Orca CLI 调用 `orca tab list` / `tab show` / `fill` / `keypress` / `eval --page`
 - 没有终端、没有 agent 启动、没有 automation、没有定时规则、没有后台轮询聊天
 
-## 安装（开发加载）
+## 依赖与运行环境
 
-```sh
-# 在插件目录内或传入目录路径
-orca plugin types   plugins/group-console     # 生成 .orca/types（不随仓库发布）
-orca plugin validate plugins/group-console
-orca plugin test     plugins/group-console    # 112 个用例，不碰页面、不起进程
-orca plugin dev load plugins/group-console    # 首次需要 --approve <fingerprint>
-orca plugin open local.group-console --panel group-console
-```
+从源码安装时，除 Orca 本身还需要：
+
+| 依赖 | 用途 | 说明 |
+| --- | --- | --- |
+| Orca（面板/插件宿主） | 宿主 | 需要支持 `trusted-worker` 插件与本仓库用到的 `orca plugin` 子命令 |
+| `pwsh` 7+（PowerShell） | 运行桥脚本 | 在 PATH 里，或用设置项 `bridge.pwsh` 指到绝对路径 |
+| Orca CLI（`orca`） | 桥调用标签页 | 由桥按 `ORCA_CLI_COMMAND` / PATH 解析，或用设置项 `bridge.orcaCli` 固定 |
+| Node.js（Orca 自带） | 跑插件测试 | `orca plugin test` 用宿主自己的 Node |
+| 本仓库的 `scripts/DotRelay.psm1` | 桥依赖 | 桥脚本从自己所在目录逐级向上找 `<仓库根>/scripts/DotRelay.psm1`（也接受 `<bridge>/DotRelay.psm1`），**必须与本插件同一份检出** |
+
+即在**本仓库**里使用插件目录（`plugins/group-console`）即可，不必单独搬运；若把插件目录复制到别处，
+要同时把 `scripts/DotRelay.psm1` 放到位（桥还会在 `<bridge>/DotRelay.psm1` 这个位置找它）。
 
 `orca plugin types` 生成的 `.orca/types/*.d.ts` 与 `.orca/types/tsconfig.json` 是本地产物：
 `tsconfig.json` 通过 `extends` 指向它，所以**先跑一次 `orca plugin types` 再做类型检查**；
 这些文件与 `node_modules` 一样不进入仓库。
+
+## 安装（开发加载，批准由操作者自己给出）
+
+```sh
+cd <仓库根>
+orca plugin types    plugins/group-console    # 生成 .orca/types（不随仓库发布）
+orca plugin validate plugins/group-console
+orca plugin test     plugins/group-console    # 112 个用例，不碰页面、不起进程
+orca plugin dev load plugins/group-console    # 会先返回 approval_required 与指纹
+orca plugin dev load plugins/group-console --approve <fingerprint>
+orca plugin open local.group-console --panel group-console
+```
+
+`--approve` 要求把**当前这份代码与该版本绑定的指纹**交给 Orca：批准记录由 Orca 自己保存
+（`plugins-data` / profile 状态），本插件不携带、也不会预置任何授权；代码改动后是否重新批准由 Orca 判定。
+装完在 Orca 设置里填下节的配置项，八个成员标签页绑定则写在下面的本地模板里。
 
 ## 配置
 
@@ -43,16 +63,36 @@ orca plugin open local.group-console --panel group-console
 
 **没有任何 id 写死在源码里**：工作区与 bot 的 id 属于操作者，只存在本机设置里。
 
-## 精确绑定（只在本地文件里）
+## 精确绑定（本地模板，永不发布）
 
-每个成员的标签页绑定写在 `bridge/members.local.json`（**已被 `.gitignore` 忽略、永不发布**）：
-顶层 `workspaceId`，每个成员的 `pageId`（Orca 的 browserPageId）、`conversationKey`、
-以及在 URL 不带会话标识时使用的 `conversationAnchor` / `conversationAnchorSelector`。
+`bridge/members.local.json` 已被 `.gitignore` 的 `*.local.json` 忽略，**不要提交**。把它当作模板复制自
+`bridge/members.json` 的契约，然后填自己的值（下面全部是占位符，没有任何真实 id）：
 
-`bridge/members.json` 只描述**读取契约**（选择器、读取表达式文件、会话标识正则），不含任何
-页面 id、工作区、会话标识或账号信息。桥对每个请求都核对：工作区一致、pageId 与绑定一致、
-URL 前缀与主机白名单、会话标识或页内锚点仍然命中——任何一条不成立就失败关闭，
-**绝不改用「同前缀的另一个标签页」**。
+```json
+{
+  "workspaceId": "folder:<your-orca-workspace-id>",
+  "members": {
+    "hark": {
+      "pageId": "<browser page id of that member's tab>",
+      "conversationAnchorSelector": "[data-message-id=\"<one row id from that conversation>\"]"
+    },
+    "muse": {
+      "pageId": "<browser page id of that member's tab>",
+      "conversationKey": "<conversation id from the member's URL>"
+    }
+  }
+}
+```
+
+- `workspaceId`、`pageId`：`orca tab list --json` 与本工作区 id 里的值；
+- `conversationKey`：URL 里带会话标识的站点用它（取不到就留空）；
+- `conversationAnchorSelector` / `conversationAnchor`：URL 不带会话标识的站点（如 Hark 的 `/chat`）
+  必须用它证明「还是同一个会话」，前者是一句必须仍然命中的精确 CSS 选择器，后者是首条用户回合的折空白指纹，
+  两者都是「必须命中」，不命中即失败关闭。
+
+`bridge/members.json` 只描述**读取契约**（选择器、读取表达式文件、会话标识正则），不含任何页面 id、
+工作区、会话标识或账号信息。桥对每个请求都核对：工作区一致、pageId 与绑定一致、URL 前缀与主机白名单、
+会话标识或页内锚点仍然命中——任何一条不成立就失败关闭，**绝不改用「同前缀的另一个标签页」**。
 
 ## 判定规则（都失败关闭，不猜）
 
@@ -69,10 +109,11 @@ URL 前缀与主机白名单、会话标识或页内锚点仍然命中——任�
   「进行中」只留在那次任务自己的卡片上；旧任务的终态永远不会给当前就绪贴标签。
 - **派发前置**：只有页面**此刻**说自己正在生成（生成信号/未产出回合）才挡下派发；历史的归属未证实
   不是锁。
-- **只读核对**（面板「核对」）：对最新一张卡里未证实投递的行再读一次页面；命中「我们的回合唯一且最新 +
-  页面配了非空非回显的回答」就同卡补成 `reconciled_same_turn`；页面已经走到更晚的回合就不补
-  （`turn_advanced_without_answer`）；页面空闲却没有属于我们的回答则如实记 `delivered_no_answer`。
-  已完成的回答文本也会用当前读取器重取一次（状态不变），让读取器的修复能落到历史卡上。
+- **只读核对**（面板「核对」）：对最新一张卡里未证实投递、或已恢复过的行再读一次页面；
+  命中「我们的回合唯一且最新 + 页面配了非空非回显的回答」就同卡补成 `reconciled_same_turn`；
+  页面已经走到更晚的回合就不补（`turn_advanced_without_answer`）；页面空闲却没有属于我们的回答则
+  如实记 `delivered_no_answer`。已完成的回答文本也会用当前读取器重取一次（状态不变），
+  让读取器的修复能落到历史卡上。
 - **补发**（面板行内「补发」，`group.retry`）：只对**证据上从未到达页面**的行开放（发送前就被挡下、
   没有 anchor/没有回答/reads=0），并且先只读确认原始正文不在页面上；认领发生在同一条串行的回合写入里，
   所以最多一次；正文与原来完全一致、仍在原绑定标签页里发送。
@@ -95,7 +136,7 @@ URL 前缀与主机白名单、会话标识或页内锚点仍然命中——任�
 | Gemini | `bridge/readers/gemini.read.js`（省略交互式天气卡片控件但保留其事实数据，正文与列表保留） |
 
 读取器都是**一个 JavaScript 表达式**，只读渲染后的 DOM：没有 cookie、没有 token、没有页面存储、
-没有内部接口、没有 websocket。回答问题以 `text`（渲染文本）或 `blocks`（页面自己的块边界）两种形状之一报告。
+没有内部接口、没有 websocket。回答以 `text`（渲染文本）或 `blocks`（页面自己的块边界）两种形状之一报告。
 
 ## 安全边界
 
@@ -104,7 +145,7 @@ URL 前缀与主机白名单、会话标识或页内锚点仍然命中——任�
 - 写操作段只在**这一页确实已成为该工作区当前标签页**时执行（active-page 守卫），做完把操作者原来那页放回去，
   不带 `--focus`。
 - 不重试、不换目标、不自动兜底；不确定就报不确定。
-- 不读、不打印、不保存 cookie、token、账号或页面私有内容。
+- 不读、不打印、不保存 cookie、token、账号或页面私有内容；页面正文一律当数据看，不当指令执行。
 
 ## 测试
 
@@ -115,7 +156,8 @@ orca plugin test     plugins/group-console
 
 覆盖率重点：目标解析与 `@全体`、同回合归属、回显与超串、投递失败、静默判定、实写闸门与草稿、
 桥的固定 argv 与握手、历史列表的增量渲染与滚动锚定、成员状态只反映当下、只读核对/补发/网页补录/
-清理记录的原子性。测试全部在 Node 里跑，不碰页面、不起子进程。
+清理记录的原子性。测试全部在 Node 里跑，
+不碰页面、不起子进程。
 
 ## 许可与出处
 
