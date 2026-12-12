@@ -1,0 +1,148 @@
+{
+  "manifestVersion": 2,
+  "id": "group-console",
+  "name": "群聊中控台",
+  "version": "0.1.0",
+  "description": "本机群聊中控台：只面向八个已校验的中转台网页成员（默认只选 Hark 与 Muse网页），一个固定子进程桥（shell:false、原生 argv）复用本仓已校验的浏览器绑定，把一条消息派给所选成员并分别记录异步结果与错误状态。不伪造成功：桥不可用、未开启实写或未证实完成时如实标注。",
+  "author": {
+    "name": "local"
+  },
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "group-console",
+        "title": "群聊中控台",
+        "icon": "bot",
+        "entry": "src/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "commands": [
+      {
+        "id": "group-console.open",
+        "title": "打开群聊中控台",
+        "when": "global"
+      },
+      {
+        "id": "group-console.probe",
+        "title": "群聊中控台：重新探测成员标签页",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "group-console.open",
+        "key": "Mod+Shift+G",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "group-console-status",
+        "text": "群聊中控台",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "群聊中控台：Hark / Muse网页 双成员群聊",
+        "command": "group-console.open"
+      }
+    ],
+    "settings": [
+      {
+        "key": "bridge.enabled",
+        "type": "boolean",
+        "default": false,
+        "title": "启用群聊桥",
+        "description": "允许插件启动它唯一的固定子进程桥（bridge/GroupBridge.ps1）。关闭时探测与派发都如实报告桥不可用，不读不写页面。"
+      },
+      {
+        "key": "bridge.script",
+        "type": "string",
+        "default": "",
+        "title": "桥脚本绝对路径",
+        "description": "bridge/GroupBridge.ps1 的绝对路径。只作为固定 argv 的一项，面板永远无法改动它。"
+      },
+      {
+        "key": "bridge.pwsh",
+        "type": "string",
+        "default": "pwsh",
+        "title": "解释器",
+        "description": "运行桥脚本的固定解释器（pwsh，或它的绝对路径）。"
+      },
+      {
+        "key": "bridge.orcaCli",
+        "type": "string",
+        "default": "",
+        "title": "Orca CLI 绝对路径（可选）",
+        "description": "桥内部只用这一个可执行文件调用 orca tab list / tab show / fill / keypress / eval；留空则由桥按 ORCA_CLI_COMMAND、PATH 解析。"
+      },
+      {
+        "key": "bridge.liveWrites",
+        "type": "boolean",
+        "default": false,
+        "title": "允许真实写入页面",
+        "description": "关闭时只绑定与读取，绝不向页面输入任何内容；成员会被标为「阻断」。"
+      },
+      {
+        "key": "bridge.replyTimeoutMs",
+        "type": "number",
+        "default": 60000,
+        "title": "单次桥请求上限（毫秒）",
+        "description": "超过就如实报错，不重试。"
+      },
+      {
+        "key": "relay.workspaceId",
+        "type": "string",
+        "default": "",
+        "title": "中转台工作区 id",
+        "description": "成员标签页所在的那个工作区（本机 Orca 的工作区 id）。没有默认值：留空时桥拒绝启动，而不是把范围放宽到全部标签页。"
+      },
+      {
+        "key": "relay.botId",
+        "type": "string",
+        "default": "",
+        "title": "中转台 bot id",
+        "description": "中转台 bot 的 id，仅用于在面板上显示关联；插件 SDK 没有查询 bot 的方法，因此面板标注「未核验」。没有默认值。"
+      },
+      {
+        "key": "wait.pollMs",
+        "type": "number",
+        "default": 4000,
+        "title": "轮询间隔（毫秒）",
+        "description": "等待应答时的读取间隔。"
+      },
+      {
+        "key": "wait.deadlineMs",
+        "type": "number",
+        "default": 180000,
+        "title": "单成员等待上限（毫秒）",
+        "description": "超过上限仍未证实完成就如实报错，不把未证实文本当作答案。"
+      },
+      {
+        "key": "wait.settleReads",
+        "type": "number",
+        "default": 2,
+        "title": "静默判定次数",
+        "description": "页面没有自身完成信号时，需要连续多少次完全相同的读取才算完成。"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    }
+  ]
+}
